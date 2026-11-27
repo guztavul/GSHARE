@@ -11,11 +11,13 @@
 //   close(peer, code) encerra a conexão
 //   load()/store(st)/clear()  estado da sala
 //   ice()             Promise<RTCIceServer[]>
+//   schedule(ms)      chama core.sweep() depois de `ms`
 
 export const ROOM_RE = /^[a-z0-9][a-z0-9-]{2,31}$/;
 export const MAX_MSG_BYTES = 64 * 1024;
 const CHAT_HISTORY = 60;
-const RECONNECT_GRACE_MS = 5 * 60 * 1000;
+const RECONNECT_GRACE_MS = 5 * 60 * 1000; // estado da sala sobrevive a quedas gerais (deploy)
+export const AWAY_GRACE_MS = 20 * 1000;    // quem cai tem 20s para voltar sem "sair" da sala
 
 export const DEFAULT_SETTINGS = Object.freeze({
   lobby: false,     // sala de espera: anfitrião aprova cada entrada
@@ -41,7 +43,7 @@ function take(rl, key, cap, perSec) {
   return b.t;
 }
 
-/** Comparação em tempo constante para a chave de anfitrião. */
+/** Comparação em tempo constante para chaves/tokens. */
 function safeEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string' || a.length !== b.length) return false;
   let r = 0;
@@ -50,7 +52,18 @@ function safeEqual(a, b) {
 }
 
 function freshState() {
-  return { hostKey: randomHex(16), presenter: null, settings: { ...DEFAULT_SETTINGS }, chat: [], recording: [] };
+  return {
+    hostKey: randomHex(16), presenter: null, settings: { ...DEFAULT_SETTINGS }, chat: [], recording: [],
+    sessions: {}, // id -> { token, name, color, host, canPresent, joinedAt } (retomada após queda)
+    away: {},     // id -> timestamp da queda
+  };
+}
+function upgrade(st) {
+  if (!st) return st;
+  st.sessions ||= {};
+  st.away ||= {};
+  st.recording ||= [];
+  return st;
 }
 
 export class RoomCore {
@@ -60,7 +73,7 @@ export class RoomCore {
   }
 
   async state() {
-    if (!this.st) this.st = (await this.io.load()) || null;
+    if (!this.st) this.st = upgrade((await this.io.load()) || null);
     return this.st;
   }
   async commit() {
@@ -69,7 +82,7 @@ export class RoomCore {
     await this.io.store(this.st);
   }
 
-  all() { return this.io.peers().filter((p) => p.data.id && !p.data.gone); }
+  all() { return this.io.peers().filter((p) => p.data.id && !p.data.gone && !p.data.left); }
   joined() { return this.all().filter((p) => p.data.status === 'joined'); }
   pending() { return this.all().filter((p) => p.data.status === 'pending'); }
   hosts() { return this.joined().filter((p) => p.data.host); }
@@ -84,6 +97,11 @@ export class RoomCore {
     p.data.gone = true;
     this.io.save(p);
     this.io.close(p, 4000, code);
+  }
+  /** Atualiza o registro de retomada de um participante. */
+  touch(st, d) {
+    const s = st.sessions[d.id];
+    if (s) Object.assign(s, { name: d.name, color: d.color, host: !!d.host, canPresent: !!d.canPresent });
   }
 
   /** Informação pública mínima para a prévia da tela inicial. */
@@ -100,6 +118,13 @@ export class RoomCore {
   }
 
   canPresent(d, st) { return d.host || d.canPresent || st.settings.present === 'all'; }
+
+  async setPresenter(st, id) {
+    if (st.presenter === id) return;
+    st.presenter = id;
+    await this.commit();
+    this.sendAll({ t: 'presenter', id });
+  }
 
   async onMessage(peer, raw) {
     if (typeof raw !== 'string' || raw.length > MAX_MSG_BYTES) return;
@@ -122,6 +147,12 @@ export class RoomCore {
     const host = !!d.host;
 
     switch (msg.t) {
+      case 'bye': {
+        // Saída intencional: sem período de tolerância.
+        await this.leave(peer);
+        this.io.close(peer, 1000, 'bye');
+        return;
+      }
       case 'signal': {
         // Sinalização só entre o apresentador e os demais.
         if (d.id !== st.presenter && msg.to !== st.presenter) return;
@@ -132,16 +163,12 @@ export class RoomCore {
 
       case 'present': {
         if (!this.canPresent(d, st)) { this.send(peer, { t: 'error', code: 'not-allowed' }); return; }
-        st.presenter = d.id;
-        await this.commit();
-        this.sendAll({ t: 'presenter', id: d.id });
+        await this.setPresenter(st, d.id);
         return;
       }
       case 'unpresent': {
         if (st.presenter !== d.id) return;
-        st.presenter = null;
-        await this.commit();
-        this.sendAll({ t: 'presenter', id: null });
+        await this.setPresenter(st, null);
         return;
       }
       case 'request-present': {
@@ -157,20 +184,16 @@ export class RoomCore {
         if (!target || target.data.status !== 'joined' || target.data.host) return;
         target.data.canPresent = !!msg.allow;
         this.io.save(target);
+        this.touch(st, target.data);
         this.sendAll({ t: 'peer-updated', peer: pub(target.data) });
         this.send(target, { t: 'grant', allow: !!msg.allow });
-        if (!msg.allow && st.presenter === target.data.id) {
-          st.presenter = null;
-          await this.commit();
-          this.sendAll({ t: 'presenter', id: null });
-        }
+        if (!msg.allow && st.presenter === target.data.id) await this.setPresenter(st, null);
+        else await this.commit();
         return;
       }
       case 'stop-presenter': {
         if (!host || !st.presenter) return;
-        st.presenter = null;
-        await this.commit();
-        this.sendAll({ t: 'presenter', id: null });
+        await this.setPresenter(st, null);
         return;
       }
       case 'admit': {
@@ -185,9 +208,12 @@ export class RoomCore {
       case 'kick': {
         if (!host || msg.id === d.id) return;
         const target = this.find(msg.id);
-        if (!target) return;
-        this.reject(target, 'kicked');
-        await this.leave(target);
+        if (target) {
+          this.reject(target, 'kicked');
+          await this.leave(target);
+        } else if (st.sessions[msg.id]) {
+          await this.finalize(msg.id); // estava ausente (caiu): remove de vez
+        }
         return;
       }
       case 'settings': {
@@ -226,6 +252,8 @@ export class RoomCore {
         d.name = clean(msg.name, 24) || d.name;
         if (isColor(msg.color)) d.color = msg.color;
         this.io.save(peer);
+        this.touch(st, d);
+        await this.commit();
         this.sendAll({ t: 'peer-updated', peer: pub(d) });
         return;
       }
@@ -275,11 +303,51 @@ export class RoomCore {
     }
   }
 
+  /** Sessões registradas sem conexão viva entram em "ausente" (ex.: após reinício do servidor). */
+  reconcile(st) {
+    const live = new Set(this.all().map((p) => p.data.id));
+    let added = false;
+    for (const id of Object.keys(st.sessions)) {
+      if (!live.has(id) && !(id in st.away)) { st.away[id] = Date.now(); added = true; }
+    }
+    if (added || Object.keys(st.away).length) this.io.schedule(AWAY_GRACE_MS + 500);
+  }
+
   async join(peer, msg) {
     const d = peer.data;
     if (d.id) return;
     if (take(peer.rl, 'join', 1, 0.01) < 0) return;
     if (this.all().length >= this.io.maxPeers) { this.reject(peer, 'room-full'); return; }
+
+    let st = await this.state();
+    const recent = !!st && Date.now() - (st.updated || 0) < RECONNECT_GRACE_MS;
+    const keyOk = !!st && safeEqual(msg.key, st.hostKey);
+
+    // ---- Retomada: mesma pessoa voltando após queda de rede/deploy ----
+    const r = msg.resume;
+    const sess = recent && r && typeof r.id === 'string' ? st.sessions[r.id] : null;
+    if (sess && safeEqual(r.token, sess.token)) {
+      for (const old of this.all()) {
+        if (old.data.id !== r.id) continue;
+        old.data.gone = true;
+        old.data.left = true;
+        this.io.save(old);
+        this.io.close(old, 4001, 'replaced');
+      }
+      Object.assign(d, {
+        id: r.id,
+        name: clean(msg.name, 24) || sess.name,
+        color: isColor(msg.color) ? msg.color : sess.color,
+        joinedAt: sess.joinedAt,
+        host: sess.host || keyOk,
+        canPresent: sess.canPresent || sess.host || keyOk,
+        token: sess.token,
+      });
+      delete st.away[r.id];
+      this.reconcile(st);
+      await this.admit(peer, st, true);
+      return;
+    }
 
     d.id = randomHex(4);
     d.name = clean(msg.name, 24) || 'Anônimo';
@@ -289,15 +357,12 @@ export class RoomCore {
     d.canPresent = false;
 
     const others = this.joined().filter((p) => p.data.id !== d.id);
-    let st = await this.state();
-    const keyOk = !!st && safeEqual(msg.key, st.hostKey);
-    // Estado recente sem ninguém conectado = queda geral (ex.: deploy). Preserva
-    // tranca/sala de espera em vez de recriar a sala aberta.
-    const recent = !!st && Date.now() - (st.updated || 0) < RECONNECT_GRACE_MS;
 
     if (!others.length && recent) {
-      st.presenter = null;
-      st.recording = [];
+      // Sala com estado recente mas ninguém conectado: queda geral. Preserva tranca/espera.
+      this.reconcile(st);
+      const anyAway = Object.keys(st.away).length > 0;
+      if (!anyAway) { st.presenter = null; st.recording = []; }
       if (keyOk) d.host = true;
       else if (st.settings.locked) { this.reject(peer, 'locked'); return; }
       else if (st.settings.lobby) {
@@ -305,7 +370,7 @@ export class RoomCore {
         this.io.save(peer);
         this.send(peer, { t: 'waiting' });
         return;
-      } else d.host = true;
+      } else d.host = !Object.values(st.sessions).some((s) => s.host);
     } else if (!others.length || !st) {
       // Sala nova (ou abandonada): quem chega vira anfitrião. Mantém a chave se for o criador voltando.
       const keep = keyOk ? st.hostKey : null;
@@ -327,64 +392,110 @@ export class RoomCore {
     await this.admit(peer, st);
   }
 
-  async admit(peer, st) {
+  async admit(peer, st, resumed = false) {
     const d = peer.data;
     d.status = 'joined';
     if (d.host) d.canPresent = true;
+    d.token ||= randomHex(16);
+    st.sessions[d.id] = { token: d.token, name: d.name, color: d.color, host: !!d.host, canPresent: !!d.canPresent, joinedAt: d.joinedAt };
     this.io.save(peer);
     await this.commit();
+    const liveIds = new Set(this.joined().map((p) => p.data.id));
     this.send(peer, {
       t: 'welcome',
       id: d.id,
       room: this.io.room,
+      resumed,
+      resume: { id: d.id, token: d.token },
       you: pub(d),
       hostKey: d.host ? st.hostKey : undefined,
       peers: this.joined().filter((p) => p.data.id !== d.id).map((p) => pub(p.data)),
+      // Quem caiu e ainda pode voltar continua na lista (marcado como ausente).
+      away: Object.keys(st.away).filter((id) => id !== d.id && !liveIds.has(id) && st.sessions[id])
+        .map((id) => ({ ...pub({ id, ...st.sessions[id] }), away: true })),
       presenter: st.presenter,
       settings: st.settings,
       chat: st.chat,
       recording: st.recording,
       iceServers: await this.io.ice(),
     });
-    this.sendAll({ t: 'peer-joined', peer: pub(d) }, d.id);
+    this.sendAll({ t: 'peer-joined', peer: pub(d), resumed }, d.id);
     if (d.host) for (const p of this.pending()) this.send(peer, { t: 'knock', peer: pub(p.data) });
   }
 
-  async onClose(peer) { await this.leave(peer); }
-
-  async leave(peer) {
+  /** Conexão caiu: vira "ausente" por AWAY_GRACE_MS antes de sair de fato. */
+  async onClose(peer) {
     const d = peer.data;
     if (!d.id || d.left) return;
+    if (d.status !== 'joined' || d.gone) { await this.leave(peer); return; }
+    d.left = true;
+    this.io.save(peer);
+    const st = await this.state();
+    if (!st) return;
+    st.away[d.id] = Date.now();
+    await this.commit();
+    this.sendAll({ t: 'peer-away', id: d.id }, d.id);
+    this.io.schedule(AWAY_GRACE_MS + 500);
+  }
+
+  /** Finaliza quem ficou ausente além do período de tolerância. */
+  async sweep() {
+    const st = await this.state();
+    if (!st) return;
+    const live = new Set(this.joined().map((p) => p.data.id));
+    const now = Date.now();
+    for (const [id, at] of Object.entries(st.away)) {
+      if (live.has(id)) { delete st.away[id]; continue; }
+      if (now - at >= AWAY_GRACE_MS) await this.finalize(id);
+    }
+    if (this.st && Object.keys(this.st.away).length) this.io.schedule(AWAY_GRACE_MS / 2);
+    if (this.st) await this.commit();
+  }
+
+  /** Saída imediata (kick, "bye", recusado). Também finaliza quem estava ausente. */
+  async leave(peer) {
+    const d = peer.data;
+    if (!d.id) return;
+    const wasAway = d.left && !d.gone;
+    if (d.left && !wasAway) return;
     d.left = true;
     d.gone = true;
     this.io.save(peer);
-    const wasJoined = d.status === 'joined';
-    if (!wasJoined) { this.sendHosts({ t: 'knock-done', id: d.id }); return; }
+    if (d.status !== 'joined') { this.sendHosts({ t: 'knock-done', id: d.id }); return; }
+    await this.finalize(d.id);
+  }
 
+  async finalize(id) {
     const st = await this.state();
     if (!st) return;
-    const rest = this.joined().filter((p) => p.data.id !== d.id);
+    const sess = st.sessions[id];
+    if (!sess && !(id in st.away)) return;
+    delete st.sessions[id];
+    delete st.away[id];
+    const rest = this.joined().filter((p) => p.data.id !== id);
 
-    if (st.presenter === d.id) { st.presenter = null; this.sendAll({ t: 'presenter', id: null }, d.id); }
-    if (st.recording.includes(d.id)) {
-      st.recording = st.recording.filter((x) => x !== d.id);
-      this.sendAll({ t: 'recording', id: d.id, on: false }, d.id);
+    if (st.presenter === id) { st.presenter = null; this.sendAll({ t: 'presenter', id: null }, id); }
+    if (st.recording.includes(id)) {
+      st.recording = st.recording.filter((x) => x !== id);
+      this.sendAll({ t: 'recording', id, on: false }, id);
     }
-    this.sendAll({ t: 'peer-left', id: d.id }, d.id);
+    this.sendAll({ t: 'peer-left', id }, id);
 
-    if (!rest.length) {
+    if (!rest.length && !Object.keys(st.away).length) {
       for (const p of this.pending()) this.reject(p, 'ended');
       this.st = null;
       await this.io.clear();
       return;
     }
 
-    // Anfitrião saiu: passa para quem está há mais tempo.
-    if (d.host && !rest.some((p) => p.data.host)) {
+    // Anfitrião saiu: passa para quem está há mais tempo (se nenhum anfitrião ausente pode voltar).
+    const hostMayReturn = Object.keys(st.away).some((a) => st.sessions[a]?.host);
+    if (sess?.host && rest.length && !rest.some((p) => p.data.host) && !hostMayReturn) {
       const next = rest.sort((a, b) => a.data.joinedAt - b.data.joinedAt)[0];
       next.data.host = true;
       next.data.canPresent = true;
       this.io.save(next);
+      this.touch(st, next.data);
       this.sendAll({ t: 'peer-updated', peer: pub(next.data) });
       this.send(next, { t: 'host-key', key: st.hostKey });
       for (const p of this.pending()) this.send(next, { t: 'knock', peer: pub(p.data) });

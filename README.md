@@ -54,6 +54,18 @@ npx wrangler secret put TURN_KEY_API_TOKEN
 
 As credenciais são temporárias (4 h) e entregues só a quem entrou numa sala, nunca em `/config.json`.
 
+## Desempenho e estabilidade
+
+- **Deploy sem queda**: o vídeo é P2P e continua enquanto o WebSocket reconecta. Cada aba guarda um token de retomada e volta com o mesmo id; ninguém "sai e entra" de novo.
+- **Ausência tolerada**: quem cai fica 20 s como "reconectando…" antes de sair da sala (alarme do Durable Object). Sair pelo botão é imediato.
+- **Recuperação de rede**: falhas usam ICE restart (troca de Wi-Fi/4G em ~1 s) antes de refazer a conexão.
+- **Codec por conteúdo**: VP9/AV1 para texto (mais nítido por bit), H.264/VP8 no modo Movimento (hardware). O codec aparece nas estatísticas.
+- **Baixa latência**: o espectador pede o menor buffer de vídeo (`jitterBufferTarget`).
+- **Ponteiro leve**: até 20 mensagens/s, só quando o cursor se move; quem recebe interpola o movimento.
+- **Camada de desenho sob demanda**: só redesenha quando algo muda ou anima.
+- **Gravação eficiente**: gera quadro só quando o vídeo muda (ou há anotação animando).
+- **Estatísticas a cada 2 s**, pausadas com a aba oculta; chat limitado a 200 itens na tela; `modulepreload` dos scripts.
+
 ## Atalhos
 
 | Tecla | Ação |

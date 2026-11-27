@@ -60,6 +60,7 @@ const state = {
   sas: new Map(),           // peerId -> emojis de verificação
   relay: localStorage.getItem('gshare:relay') === '1',
   turn: false,
+  lastChatTs: 0,
 };
 
 const hostKeyName = () => 'gshare:host:' + state.room;
@@ -321,24 +322,43 @@ $('#name-form').addEventListener('submit', () => {
 // ---------------------------------------------------------------------------
 // WebSocket
 // ---------------------------------------------------------------------------
+const resumeKey = () => 'gshare:resume:' + state.room;
+let lostToast = 0;
+
 function connect() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
   const ws = new WebSocket(`${proto}://${location.host}/ws?room=${encodeURIComponent(state.room)}`);
   state.ws = ws;
   let keepalive = 0;
   ws.onopen = () => {
-    state.wsRetry = 0;
-    ws.send(JSON.stringify({ t: 'join', room: state.room, name: state.me.name, color: state.me.color, key: localStorage.getItem(hostKeyName()) || undefined }));
+    let resume = null;
+    try { resume = JSON.parse(sessionStorage.getItem(resumeKey()) || 'null'); } catch { /* noop */ }
+    ws.send(JSON.stringify({
+      t: 'join', room: state.room, name: state.me.name, color: state.me.color,
+      key: localStorage.getItem(hostKeyName()) || undefined,
+      resume: resume || undefined,
+    }));
     // Mantém proxies/CDN sem derrubar a conexão ociosa.
     keepalive = setInterval(() => { if (ws.readyState === 1) ws.send('ping'); }, 25_000);
   };
   ws.onmessage = (e) => { let m; try { m = JSON.parse(e.data); } catch { return; } handle(m); };
-  ws.onclose = () => {
+  ws.onclose = (e) => {
     clearInterval(keepalive);
     if (state.leaving || state.ws !== ws) return;
-    closeAllPcs();
-    const delay = Math.min(8000, 500 * 2 ** state.wsRetry++);
-    toast('Conexão perdida — reconectando…', 'var(--danger)');
+    if (e.code === 4001) {
+      // Outra aba assumiu esta mesma sessão.
+      state.leaving = true;
+      sessionStorage.removeItem(resumeKey());
+      toast('Esta sala foi aberta em outra aba', 'var(--danger)', 5000);
+      navigate('/');
+      return;
+    }
+    // O vídeo é P2P: as conexões continuam vivas enquanto o WebSocket volta
+    // (ex.: deploy do servidor). Primeira tentativa é imediata e silenciosa.
+    const delay = state.wsRetry === 0 ? 150 : Math.min(8000, 400 * 2 ** state.wsRetry);
+    state.wsRetry++;
+    clearTimeout(lostToast);
+    lostToast = setTimeout(() => toast('Conexão com o servidor perdida — reconectando…', 'var(--danger)'), 2500);
     setTimeout(() => { if (!state.leaving && state.room) connect(); }, delay);
   };
 }
@@ -349,7 +369,12 @@ function handle(m) {
     case 'welcome': {
       const wasPresenting = !!state.localStream;
       const wasHost = state.me.host;
+      const prevId = state.me.id;
+      const sameId = prevId === m.id;
       state.me.id = m.id;
+      state.wsRetry = 0;
+      clearTimeout(lostToast);
+      if (m.resume) sessionStorage.setItem(resumeKey(), JSON.stringify(m.resume));
       state.waiting = false;
       state.me.host = !!m.you?.host;
       state.me.canPresent = !!m.you?.canPresent;
@@ -359,13 +384,31 @@ function handle(m) {
       state.recordingIds = new Set(m.recording || []);
       renderRecNotice();
       if (state.me.host && !wasHost && m.peers.length) toast('Você é o anfitrião desta sala', state.me.color);
-      state.peers = new Map(m.peers.map((p) => [p.id, p]));
-      state.presenter = m.presenter;
-      el.chatList.innerHTML = '';
-      m.chat.forEach(addChat);
-      if (!m.chat.length) chatEmpty();
-      state.unread = 0;
-      if (wasPresenting) wsSend({ t: 'present' });
+      state.peers = new Map([...(m.away || []), ...m.peers].map((p) => [p.id, p]));
+      const prevPresenter = state.presenter;
+      if (!sameId) {
+        // Sessão nova (não retomada): conexões antigas não valem mais.
+        closeAllPcs();
+        if (!wasPresenting) detachVideo();
+        state.presenter = m.presenter === prevId ? null : m.presenter;
+      } else {
+        state.presenter = m.presenter;
+        if (prevPresenter && prevPresenter !== m.presenter && prevPresenter !== state.me.id) { closePc(prevPresenter); detachVideo(); }
+      }
+      if (sameId) {
+        // Retomada: mantém o histórico local e só acrescenta o que chegou durante a queda.
+        m.chat.filter((c) => c.ts > state.lastChatTs).forEach(addChat);
+      } else {
+        el.chatList.innerHTML = '';
+        state.lastChatTs = 0;
+        m.chat.forEach(addChat);
+        if (!m.chat.length) chatEmpty();
+        state.unread = 0;
+      }
+      if (wasPresenting) {
+        if (sameId && m.presenter === state.me.id) syncPresenterPcs();
+        else wsSend({ t: 'present' });
+      }
       saveRecent(state.room);
       renderAll();
       break;
@@ -417,13 +460,23 @@ function handle(m) {
       renderRecNotice();
       break;
     }
-    case 'peer-joined':
+    case 'peer-joined': {
+      const known = state.peers.has(m.peer.id);
       state.peers.set(m.peer.id, m.peer);
-      toast(`${m.peer.name} entrou`, m.peer.color);
-      sysChat(`${m.peer.name} entrou`);
-      if (amPresenter()) connectTo(m.peer.id);
+      if (!known && !m.resumed) {
+        toast(m.peer.name + ' entrou', m.peer.color);
+        sysChat(m.peer.name + ' entrou');
+      }
+      // Quem voltou com a conexão de vídeo ainda viva não precisa renegociar.
+      if (amPresenter() && state.localStream && !pcHealthy(m.peer.id)) connectTo(m.peer.id);
       renderAll();
       break;
+    }
+    case 'peer-away': {
+      const p = state.peers.get(m.id);
+      if (p) { p.away = true; renderPeople(); }
+      break;
+    }
     case 'peer-left': {
       const p = state.peers.get(m.id);
       state.peers.delete(m.id);
@@ -488,29 +541,91 @@ const amPresenter = () => state.presenter && state.presenter === state.me.id;
 function newPc(pid) {
   const pc = new RTCPeerConnection({
     iceServers: state.config.iceServers,
+    bundlePolicy: 'max-bundle',
     iceTransportPolicy: state.relay && state.turn ? 'relay' : 'all',
   });
   state.pcs.set(pid, pc);
   pc.onicecandidate = (e) => { if (e.candidate) wsSend({ t: 'signal', to: pid, data: { candidate: e.candidate } }); };
   pc.onconnectionstatechange = () => {
-    if (pc.connectionState === 'failed') {
-      if (amPresenter() && state.peers.has(pid)) {
-        if (!pc._retried) { connectTo(pid, true); }
-        else toast(`Não foi possível conectar com ${state.peers.get(pid)?.name} (rede restrita — configure um TURN)`, 'var(--danger)', 5000);
-      }
-    }
-    if (pc.connectionState === 'connected') {
+    const cs = pc.connectionState;
+    clearTimeout(pc._dcTimer);
+    if (cs === 'failed') recover(pid, pc);
+    // "disconnected" costuma voltar sozinho; se passar de 3s, reinicia o ICE.
+    if (cs === 'disconnected') pc._dcTimer = setTimeout(() => { if (pc.connectionState === 'disconnected') recover(pid, pc); }, 3000);
+    if (cs === 'connected') {
+      pc._restarts = 0;
       sasFor(pc).then((s) => { if (s && state.pcs.get(pid) === pc) { state.sas.set(pid, s); renderPeople(); renderVerify(); } });
     }
     if (pid === state.presenter) renderStage();
   };
   pc.ontrack = (e) => {
     if (pid !== state.presenter) return;
+    // Menor atraso possível para tela compartilhada.
+    try {
+      if ('jitterBufferTarget' in e.receiver) e.receiver.jitterBufferTarget = 0;
+      else e.receiver.playoutDelayHint = 0;
+    } catch { /* navegador sem suporte */ }
     const stream = e.streams[0] || new MediaStream([e.track]);
     state.remoteStream = stream;
     attachVideo(stream, false);
   };
   return pc;
+}
+
+const pcHealthy = (pid) => {
+  const pc = state.pcs.get(pid);
+  return !!pc && ['new', 'connecting', 'connected'].includes(pc.connectionState);
+};
+
+/** Apresentador: garante conexão com todos (sem refazer as que estão boas). */
+function syncPresenterPcs() {
+  for (const [pid, p] of state.peers) if (!p.away && !pcHealthy(pid)) connectTo(pid);
+}
+
+function recover(pid, pc) {
+  if (state.pcs.get(pid) !== pc) return;
+  if (amPresenter()) iceRestart(pid);
+  else if (pid === state.presenter && Date.now() - (pc._askAt || 0) > 3000) {
+    pc._askAt = Date.now();
+    wsSend({ t: 'signal', to: pid, data: { want: 'restart' } });
+  }
+}
+
+/** Reinicia só o caminho de rede (ICE) — bem mais rápido que refazer a conexão. */
+async function iceRestart(pid) {
+  const pc = state.pcs.get(pid);
+  if (!pc || !state.localStream) return;
+  if (pc.signalingState !== 'stable') return;
+  pc._restarts = (pc._restarts || 0) + 1;
+  if (pc._restarts > 2) {
+    if (!pc._retried) { connectTo(pid, true); return; }
+    toast('Não foi possível conectar com ' + (state.peers.get(pid)?.name || 'um participante') + ' (rede restrita — configure um TURN)', 'var(--danger)', 5000);
+    return;
+  }
+  try {
+    const offer = await pc.createOffer({ iceRestart: true });
+    await pc.setLocalDescription(offer);
+    wsSend({ t: 'signal', to: pid, data: { sdp: pc.localDescription, restart: true } });
+  } catch { connectTo(pid, true); }
+}
+
+// Codec por tipo de conteúdo: VP9/AV1 deixam texto mais nítido por bit;
+// H.264/VP8 usam aceleração de hardware e aguentam melhor movimento.
+const CODEC_ORDER = {
+  detail: ['video/VP9', 'video/AV1', 'video/H264', 'video/VP8'],
+  motion: ['video/H264', 'video/VP8', 'video/VP9', 'video/AV1'],
+};
+function preferCodecs(pc) {
+  try {
+    const caps = window.RTCRtpReceiver?.getCapabilities?.('video');
+    if (!caps) return;
+    const order = CODEC_ORDER[QUALITY[state.quality].hint === 'motion' ? 'motion' : 'detail'];
+    const rank = (c) => { const i = order.indexOf(c.mimeType); return i < 0 ? order.length : i; };
+    const codecs = [...caps.codecs].sort((a, b) => rank(a) - rank(b));
+    for (const t of pc.getTransceivers()) {
+      if (t.sender.track?.kind === 'video' && t.setCodecPreferences) t.setCodecPreferences(codecs);
+    }
+  } catch { /* mantém padrão do navegador */ }
 }
 
 async function connectTo(pid, retry = false) {
@@ -519,6 +634,7 @@ async function connectTo(pid, retry = false) {
   const pc = newPc(pid);
   pc._retried = retry;
   for (const track of state.localStream.getTracks()) pc.addTrack(track, state.localStream);
+  preferCodecs(pc);
   await applyBitrate(pc);
   try {
     const offer = await pc.createOffer();
@@ -530,10 +646,18 @@ async function connectTo(pid, retry = false) {
 async function onSignal(from, data) {
   if (!data) return;
   try {
+    if (data.want === 'restart') {
+      if (amPresenter()) iceRestart(from);
+      return;
+    }
     if (data.sdp?.type === 'offer') {
       if (from !== state.presenter) return;
-      closePc(from);
-      const pc = newPc(from);
+      let pc = state.pcs.get(from);
+      // ICE restart reaproveita a conexão; oferta nova recria.
+      if (!data.restart || !pc || pc.signalingState === 'closed') {
+        closePc(from);
+        pc = newPc(from);
+      }
       await pc.setRemoteDescription(data.sdp);
       await flushIce(from);
       const answer = await pc.createAnswer();
@@ -581,7 +705,7 @@ function onPresenter(id) {
     else { closePc(prev); detachVideo(); }
   }
   if (id && id === state.me.id) {
-    for (const pid of state.peers.keys()) connectTo(pid);
+    syncPresenterPcs();
   } else if (id && id !== prev) {
     const p = state.peers.get(id);
     if (p) { toast(`${p.name} começou a transmitir`, p.color); sysChat(`${p.name} começou a transmitir`); }
@@ -731,7 +855,7 @@ function detachVideo() {
   renderAll();
 }
 $('#unmute').addEventListener('click', () => { el.video.muted = false; el.video.play(); $('#unmute').hidden = true; });
-el.video.addEventListener('resize', () => renderStage());
+el.video.addEventListener('resize', () => { renderStage(); overlay?.invalidate(); });
 
 // ---------------------------------------------------------------------------
 // Ferramentas: reações, gravação, captura, PiP, tela cheia
@@ -765,8 +889,10 @@ function makeCompositor() {
       const w = v.videoWidth || 1280, h = v.videoHeight || 720;
       if (out.width !== w || out.height !== h) { out.width = ink.width = w; out.height = ink.height = h; }
       c.drawImage(v, 0, 0, w, h);
-      overlay.renderTo(ic, w, h);
-      c.drawImage(ink, 0, 0);
+      if (!overlay.isEmpty()) {
+        overlay.renderTo(ic, w, h);
+        c.drawImage(ink, 0, 0);
+      }
     },
   };
 }
@@ -785,10 +911,24 @@ function startRecording() {
   if (!window.MediaRecorder) { toast('Gravação não suportada neste navegador', 'var(--danger)'); return; }
   const roomName = state.room;
   const comp = makeCompositor();
-  let raf = 0;
-  const tick = () => { comp.draw(); raf = requestAnimationFrame(tick); };
-  tick();
-  const stream = comp.canvas.captureStream(30);
+  comp.draw();
+  // Só gera quadro quando o vídeo muda (ou há anotação animando): bem menos CPU que 60 quadros/s fixos.
+  const manual = 'requestFrame' in (window.CanvasCaptureMediaStreamTrack?.prototype || {});
+  const stream = comp.canvas.captureStream(manual ? 0 : 30);
+  const vt = stream.getVideoTracks()[0];
+  const v = el.video;
+  let stopped = false;
+  let inkTimer = 0;
+  const push = () => { comp.draw(); if (manual) vt.requestFrame(); };
+  if (v.requestVideoFrameCallback) {
+    const onFrame = () => { if (stopped) return; push(); v.requestVideoFrameCallback(onFrame); };
+    v.requestVideoFrameCallback(onFrame);
+    const inkLoop = () => { if (stopped) return; if (!overlay.isEmpty()) push(); inkTimer = setTimeout(inkLoop, 1000 / 30); };
+    inkLoop();
+  } else {
+    const loop = () => { if (stopped) return; push(); inkTimer = setTimeout(loop, 1000 / 30); };
+    loop();
+  }
   const src = el.video.srcObject;
   src?.getAudioTracks().forEach((t) => stream.addTrack(t));
   const mime = ['video/webm;codecs=vp9,opus', 'video/webm;codecs=vp8,opus', 'video/webm', 'video/mp4']
@@ -797,7 +937,8 @@ function startRecording() {
   const chunks = [];
   rec.ondataavailable = (e) => e.data.size && chunks.push(e.data);
   rec.onstop = () => {
-    cancelAnimationFrame(raf);
+    stopped = true;
+    clearTimeout(inkTimer);
     clearInterval(rec._timer);
     const type = rec.mimeType || 'video/webm';
     download(new Blob(chunks, { type }), `gshare-${roomName}-${Date.now()}.${type.includes('mp4') ? 'mp4' : 'webm'}`);
@@ -869,6 +1010,9 @@ function leaveRoom() {
   stopShare(false);
   closeAllPcs();
   detachVideo();
+  if (state.ws?.readyState === 1) state.ws.send(JSON.stringify({ t: 'bye' }));
+  if (state.room) sessionStorage.removeItem(resumeKey());
+  clearTimeout(lostToast);
   state.ws?.close();
   state.ws = null;
   state.room = null;
@@ -914,6 +1058,7 @@ function linkify(text) {
   return frag;
 }
 function addChat(m) {
+  state.lastChatTs = Math.max(state.lastChatTs || 0, m.ts || 0);
   $('.chat-empty', el.chatList)?.remove();
   const li = document.createElement('li');
   const who = document.createElement('div');
@@ -928,6 +1073,7 @@ function addChat(m) {
   text.append(linkify(m.text));
   li.append(who, text);
   el.chatList.append(li);
+  trimChat();
   el.chatList.scrollTop = el.chatList.scrollHeight;
   typingPeers.delete(m.from);
   renderTyping();
@@ -937,12 +1083,17 @@ function addChat(m) {
     if (!state.panelOpen) toast(`${m.name}: ${m.text.slice(0, 60)}`, m.color);
   }
 }
+// Mantém o DOM leve em salas longas.
+function trimChat() {
+  while (el.chatList.children.length > 200) el.chatList.firstElementChild.remove();
+}
 function sysChat(text) {
   $('.chat-empty', el.chatList)?.remove();
   const li = document.createElement('li');
   li.className = 'sys';
   li.textContent = text;
   el.chatList.append(li);
+  trimChat();
   el.chatList.scrollTop = el.chatList.scrollHeight;
 }
 
@@ -1114,7 +1265,7 @@ function renderPeople() {
   av.innerHTML = '';
   all.slice(0, 5).forEach((p) => {
     const a = document.createElement('span');
-    a.className = `avatar${p.id && p.id === state.presenter ? ' presenting' : ''}`;
+    a.className = `avatar${p.id && p.id === state.presenter ? ' presenting' : ''}${p.away ? ' away' : ''}`;
     a.style.background = p.color;
     a.textContent = initials(p.name);
     a.title = p.me ? `${p.name} (você)` : p.name;
@@ -1133,7 +1284,8 @@ function renderPeople() {
     const li = document.createElement('li');
     const live = p.id && p.id === state.presenter;
     const sas = !p.me && state.sas.get(p.id);
-    const tag = live ? '<span class="tag live">● transmitindo</span>'
+    const tag = p.away ? '<span class="tag">reconectando…</span>'
+      : live ? '<span class="tag live">● transmitindo</span>'
       : p.host ? '<span class="tag host">' + icons.crown + ' anfitrião</span>'
       : '<span class="tag">' + (p.canPresent ? 'pode transmitir' : 'assistindo') + '</span>';
     const acts = state.me.host && !p.me
@@ -1142,6 +1294,7 @@ function renderPeople() {
           '<button class="icon-btn kick" data-pa="kick" data-id="' + esc(p.id) + '" title="Remover da sala">' + icons.userX + '</button>' +
         '</span>'
       : '';
+    if (p.away) li.className = 'away';
     li.innerHTML = '<span class="avatar" style="background:' + p.color + '">' + esc(initials(p.name)) + '</span>' +
       '<span class="pinfo"><span>' + esc(p.name) + (p.me ? ' <span class="muted">(você)</span>' : '') + '</span>' +
       (sas ? '<small title="Código de verificação">🔒 ' + sas + '</small>' : '') + '</span>' +
@@ -1442,16 +1595,22 @@ window.addEventListener('keydown', (e) => {
 // ---------------------------------------------------------------------------
 async function updateStats() {
   const s = $('#stats');
-  if (!state.room || !state.me.id) return;
+  if (!state.room || !state.me.id || document.hidden) return;
   if (state.localStream) {
     let bytes = 0;
     const now = performance.now();
     let kbps = 0;
+    let codec = '';
     for (const [pid, pc] of state.pcs) {
       const rep = await pc.getStats().catch(() => null);
       if (!rep) continue;
       let b = 0;
-      rep.forEach((r) => { if (r.type === 'outbound-rtp' && r.kind === 'video') b += r.bytesSent; });
+      rep.forEach((r) => {
+        if (r.type === 'outbound-rtp' && r.kind === 'video') {
+          b += r.bytesSent;
+          if (!codec && r.codecId) codec = (rep.get(r.codecId)?.mimeType || '').split('/')[1] || '';
+        }
+      });
       const last = state.stats.last.get(pid);
       if (last) kbps += ((b - last.b) * 8) / (now - last.t);
       state.stats.last.set(pid, { b, t: now });
@@ -1459,7 +1618,7 @@ async function updateStats() {
     }
     const t = state.localStream.getVideoTracks()[0]?.getSettings() || {};
     const viewers = [...state.pcs.values()].filter((pc) => pc.connectionState === 'connected').length;
-    s.textContent = `${viewers} assistindo · ${t.width || '?'}×${t.height || '?'} · ${(kbps / 1000).toFixed(1)} Mbps`;
+    s.textContent = `${viewers} assistindo · ${t.width || '?'}×${t.height || '?'} · ${(kbps / 1000).toFixed(1)} Mbps${codec ? ' · ' + codec : ''}`;
     s.hidden = false;
     return;
   }
@@ -1473,14 +1632,15 @@ async function updateStats() {
     if (r.type === 'candidate-pair' && r.state === 'succeeded' && r.nominated) rtt = r.currentRoundTripTime;
   });
   if (!v) return;
+  const codec = v.codecId ? (rep.get(v.codecId)?.mimeType || '').split('/')[1] || '' : '';
   const now = performance.now();
   const last = state.stats.last.get('in');
   const kbps = last ? ((v.bytesReceived - last.b) * 8) / (now - last.t) : 0;
   state.stats.last.set('in', { b: v.bytesReceived, t: now });
-  s.textContent = `${v.frameWidth || '?'}×${v.frameHeight || '?'} · ${Math.round(v.framesPerSecond || 0)}fps · ${(kbps / 1000).toFixed(1)} Mbps${rtt != null ? ` · ${Math.round(rtt * 1000)}ms` : ''}`;
+  s.textContent = `${v.frameWidth || '?'}×${v.frameHeight || '?'} · ${Math.round(v.framesPerSecond || 0)}fps · ${(kbps / 1000).toFixed(1)} Mbps${rtt != null ? ` · ${Math.round(rtt * 1000)}ms` : ''}${codec ? ' · ' + codec : ''}`;
   s.hidden = false;
 }
-setInterval(updateStats, 1000);
+setInterval(updateStats, 2000);
 
 // ---------------------------------------------------------------------------
 // Boot

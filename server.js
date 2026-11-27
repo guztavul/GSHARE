@@ -98,13 +98,22 @@ function getRoom(code) {
     store: async (st) => { room.state = st; },
     clear: async () => { room.state = null; },
     ice: iceServers,
+    schedule: (ms) => {
+      clearTimeout(room.timer);
+      room.timer = setTimeout(async () => {
+        await room.core.sweep().catch((e) => console.error('[gshare] sweep', e));
+        dropIfEmpty(room);
+      }, ms);
+      room.timer.unref?.();
+    },
   });
   rooms.set(code, room);
   return room;
 }
 
+// Só descarta a sala quando não há conexões nem ninguém ausente que possa voltar.
 function dropIfEmpty(room) {
-  if (room.sockets.size === 0) rooms.delete(room.code);
+  if (room.sockets.size === 0 && !room.state) { clearTimeout(room.timer); rooms.delete(room.code); }
 }
 
 // ---------------------------------------------------------------------------

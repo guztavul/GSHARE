@@ -6,6 +6,8 @@ const INK_LIFE = 3200;   // ms visível antes de começar a sumir
 const INK_FADE = 1400;   // ms de fade
 const POINTER_IDLE = 2500;
 const TRAIL = 14;
+const SEND_MS = 50;        // ponteiro: 20 msg/s no máximo
+const SEND_MIN_DELTA = 0.0015; // ignora tremidas menores que ~0,15% da tela
 
 export function createOverlay({ canvas, video, stage, send, self }) {
   const ctx = canvas.getContext('2d');
@@ -26,7 +28,7 @@ export function createOverlay({ canvas, video, stage, send, self }) {
     canvas.width = canvas.clientWidth * dpr;
     canvas.height = canvas.clientHeight * dpr;
   }
-  new ResizeObserver(resize).observe(canvas);
+  new ResizeObserver(() => { resize(); invalidate(); }).observe(canvas);
   resize();
 
   // Retângulo real do conteúdo do vídeo (object-fit: contain).
@@ -49,16 +51,22 @@ export function createOverlay({ canvas, video, stage, send, self }) {
 
   // ---------------- entrada local ----------------
   let lastPointerSend = 0;
+  let lastSent = { x: -1, y: -1 };
   let drawing = null; // { id, pending: [] }
   let flushTimer = 0;
 
-  function updatePointer(id, x, y, name, c) {
+  // x/y = alvo recebido; rx/ry = posição desenhada (interpolada a cada quadro).
+  function updatePointer(id, x, y, name, c, snap = false) {
     const now = performance.now();
     let p = pointers.get(id);
-    if (!p) { p = { x, y, name, color: c, trail: [], seen: now }; pointers.set(id, p); }
+    if (!p) { p = { x, y, rx: x, ry: y, name, color: c, trail: [], seen: now }; pointers.set(id, p); }
     p.x = x; p.y = y; p.name = name; p.color = c; p.seen = now;
-    p.trail.push({ x, y, t: now });
-    if (p.trail.length > TRAIL) p.trail.shift();
+    if (snap) {
+      p.rx = x; p.ry = y;
+      p.trail.push({ x, y, t: now });
+      if (p.trail.length > TRAIL) p.trail.shift();
+    }
+    invalidate();
   }
 
   function flushInk() {
@@ -76,16 +84,18 @@ export function createOverlay({ canvas, video, stage, send, self }) {
     }
     if (s.pts.length > 4000) s.pts.splice(0, s.pts.length - 4000);
     s.updated = performance.now();
+    invalidate();
   }
 
   canvas.addEventListener('pointermove', (e) => {
     if (tool === 'none') return;
     const { x, y } = toNorm(e);
     const me = self();
-    updatePointer('me', x, y, me.name, color);
+    updatePointer('me', x, y, me.name, color, true);
     const now = performance.now();
-    if (now - lastPointerSend > 33) {
+    if (now - lastPointerSend > SEND_MS && (Math.abs(x - lastSent.x) > SEND_MIN_DELTA || Math.abs(y - lastSent.y) > SEND_MIN_DELTA)) {
       lastPointerSend = now;
+      lastSent = { x, y };
       send({ t: 'pointer', x: +x.toFixed(4), y: +y.toFixed(4), color });
     }
     if (drawing) {
@@ -105,6 +115,7 @@ export function createOverlay({ canvas, video, stage, send, self }) {
       addInk(drawing.id, drawing.pending, color, keepInk);
     } else if (tool === 'pointer') {
       pings.push({ x, y, color, t: performance.now() });
+      invalidate();
       send({ t: 'pointer', x: +x.toFixed(4), y: +y.toFixed(4), color, ping: true });
     }
   });
@@ -119,12 +130,14 @@ export function createOverlay({ canvas, video, stage, send, self }) {
   canvas.addEventListener('pointerleave', () => {
     if (tool === 'none') return;
     pointers.delete('me');
+    invalidate();
     send({ t: 'pointer', x: null });
   });
 
   // ---------------- renderização ----------------
   function render(target = ctx, W = canvas.width, H = canvas.height, scale = dpr, rect = null) {
     const now = performance.now();
+    let busy = false;
     const r = rect || contentRect(W / scale, H / scale);
     const X = (nx) => (r.x + nx * r.w) * scale;
     const Y = (ny) => (r.y + ny * r.h) * scale;
@@ -138,6 +151,7 @@ export function createOverlay({ canvas, video, stage, send, self }) {
       let a = 1;
       if (!s.keep && age > INK_LIFE) a = 1 - (age - INK_LIFE) / INK_FADE;
       if (a <= 0) { strokes.delete(id); continue; }
+      if (!s.keep) busy = true;
       if (s.pts.length === 0) continue;
       target.globalAlpha = a;
       target.strokeStyle = s.color;
@@ -166,6 +180,7 @@ export function createOverlay({ canvas, video, stage, send, self }) {
       const p = pings[i];
       const k = (now - p.t) / 900;
       if (k >= 1) { pings.splice(i, 1); continue; }
+      busy = true;
       target.strokeStyle = p.color;
       target.globalAlpha = 1 - k;
       target.lineWidth = 2 * scale;
@@ -182,7 +197,17 @@ export function createOverlay({ canvas, video, stage, send, self }) {
     for (const [id, p] of pointers) {
       const idle = now - p.seen;
       if (idle > POINTER_IDLE) { pointers.delete(id); continue; }
+      busy = true;
       const a = idle > POINTER_IDLE - 600 ? (POINTER_IDLE - idle) / 600 : 1;
+      // interpolação suave até o alvo (só no canvas principal)
+      if (target === ctx) {
+        const dx = p.x - p.rx, dy = p.y - p.ry;
+        if (Math.abs(dx) > 1e-4 || Math.abs(dy) > 1e-4) {
+          p.rx += dx * 0.35; p.ry += dy * 0.35;
+          p.trail.push({ x: p.rx, y: p.ry, t: now });
+          if (p.trail.length > TRAIL) p.trail.shift();
+        }
+      }
       // rastro
       const pts = p.trail.filter((q) => now - q.t < 260);
       if (pts.length > 1) {
@@ -197,7 +222,7 @@ export function createOverlay({ canvas, video, stage, send, self }) {
         }
       }
       target.globalAlpha = a;
-      const cx = X(p.x), cy = Y(p.y);
+      const cx = X(p.rx), cy = Y(p.ry);
       target.fillStyle = p.color;
       target.shadowColor = p.color;
       target.shadowBlur = 18 * scale;
@@ -222,6 +247,7 @@ export function createOverlay({ canvas, video, stage, send, self }) {
       }
     }
     target.globalAlpha = 1;
+    return busy;
   }
 
   function roundRect(c, x, y, w, h, r) {
@@ -234,12 +260,17 @@ export function createOverlay({ canvas, video, stage, send, self }) {
     c.closePath();
   }
 
+  // Desenha só quando algo mudou ou ainda está animando (economiza CPU/bateria).
   let raf = 0;
-  const loop = () => { render(); raf = requestAnimationFrame(loop); };
-  loop();
+  function frame() {
+    raf = 0;
+    if (render()) invalidate();
+  }
+  function invalidate() { if (!raf) raf = requestAnimationFrame(frame); }
+  invalidate();
 
   return {
-    setTool(t) { tool = t; stage.dataset.tool = t; if (t === 'none') pointers.delete('me'); },
+    setTool(t) { tool = t; stage.dataset.tool = t; if (t === 'none') pointers.delete('me'); invalidate(); },
     getTool: () => tool,
     setColor(c) { color = c; },
     getColor: () => color,
@@ -247,18 +278,20 @@ export function createOverlay({ canvas, video, stage, send, self }) {
     getKeep: () => keepInk,
     remotePointer(from, msg, peer) {
       if (!peer) return;
-      if (msg.x == null) { pointers.delete(from); return; }
+      if (msg.x == null) { pointers.delete(from); invalidate(); return; }
       if (!Number.isFinite(msg.x) || !Number.isFinite(msg.y)) return;
       const c = typeof msg.color === 'string' ? msg.color : peer.color;
       updatePointer(from, msg.x, msg.y, peer.name, c);
-      if (msg.ping) pings.push({ x: msg.x, y: msg.y, color: c, t: performance.now() });
+      if (msg.ping) { pings.push({ x: msg.x, y: msg.y, color: c, t: performance.now() }); invalidate(); }
     },
     remoteDraw(msg) {
       if (typeof msg.id !== 'string' || !Array.isArray(msg.pts)) return;
       addInk(msg.id, msg.pts.slice(0, 500), typeof msg.color === 'string' ? msg.color : '#c8ff3d', !!msg.keep);
     },
-    clear() { strokes.clear(); pings.length = 0; },
-    removePeer(id) { pointers.delete(id); },
+    clear() { strokes.clear(); pings.length = 0; invalidate(); },
+    removePeer(id) { pointers.delete(id); invalidate(); },
+    invalidate,
+    isEmpty: () => !strokes.size && !pointers.size && !pings.length,
     /** Renderiza tinta/ponteiros num contexto externo do tamanho do vídeo (captura/gravação). */
     renderTo(target, w, h) { render(target, w, h, 1, { x: 0, y: 0, w, h }); },
     destroy() { cancelAnimationFrame(raf); },

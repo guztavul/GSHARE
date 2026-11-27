@@ -497,3 +497,5 @@ kbd {
 .chat-form input:disabled { opacity: .5; }
 .dock-btn .lockdot { position: absolute; top: 7px; right: 7px; width: 7px; height: 7px; border-radius: 50%; background: var(--danger); }
 @media (max-width: 900px) { .requests { top: 64px; right: 12px; } }
+
+.people-list li.away, .avatar.away { opacity: .45; }

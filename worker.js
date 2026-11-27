@@ -77,7 +77,19 @@ export class Room extends DurableObject {
       store: (st) => this.ctx.storage.put('state', st),
       clear: () => this.ctx.storage.deleteAll(),
       ice: () => this.ice(),
+      // Alarme do DO acorda o objeto mesmo hibernado para finalizar quem não voltou.
+      schedule: (ms) => {
+        this.ctx.waitUntil((async () => {
+          const at = Date.now() + ms;
+          const cur = await this.ctx.storage.getAlarm();
+          if (!cur || cur > at) await this.ctx.storage.setAlarm(at);
+        })());
+      },
     });
+  }
+
+  async alarm() {
+    await this.core.sweep();
   }
 
   get code() {
