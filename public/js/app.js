@@ -3,6 +3,8 @@ import { icons } from './icons.js';
 import { startField } from './field.js';
 import { createOverlay } from './overlay.js';
 import { qrSvg } from './qr.js';
+import { createFeatures } from './features.js';
+import { t, startI18n, getLang, setLang, LANGS } from './i18n.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -13,7 +15,7 @@ const ADJ = ['Veloz', 'Curiosa', 'Sábia', 'Neon', 'Zen', 'Ágil', 'Calma', 'Lun
 const EMOJIS = ['👍', '❤️', '😂', '🔥', '👏', '🤯', '👀', '🎉'];
 const ROOM_RE = /^[a-z0-9][a-z0-9-]{2,31}$/;
 const CAN_SHARE = !!navigator.mediaDevices?.getDisplayMedia;
-const DEFAULT_SETTINGS = { lobby: false, locked: false, present: 'host', ink: true, reactions: true, chat: true };
+const DEFAULT_SETTINGS = { lobby: true, locked: false, present: 'host', ink: true, reactions: true, chat: true, voice: true };
 // Emojis do código de verificação (SAS). Mesma lista em todos os clientes.
 const SAS = ['🐶', '🐱', '🦊', '🐻', '🐼', '🐨', '🐯', '🦁', '🐮', '🐷', '🐸', '🐵', '🐔', '🐧', '🦉', '🦄',
   '🐝', '🦋', '🐌', '🐞', '🐢', '🐙', '🦀', '🐬', '🐳', '🌵', '🌲', '🌴', '🍀', '🍁', '🍄', '🌻',
@@ -173,7 +175,7 @@ function describeRoom(info, target) {
   const parts = [info.live ? 'Ao vivo' : 'Sala ativa', n];
   if (info.locked) parts.push('trancada pelo anfitrião');
   else if (info.lobby) parts.push('entrada com aprovação');
-  target.innerHTML = '<span class="pdot"></span>' + esc(parts.join(' · '));
+  target.innerHTML = '<span class="pdot"></span>' + esc(parts.map((p) => t(p)).join(' · '));
 }
 
 function toast(text, color = 'var(--accent)', ms = 2600) {
@@ -291,6 +293,10 @@ function showRoom(code) {
     overlay = createOverlay({
       canvas: el.overlay, video: el.video, stage: el.stage,
       send: (m) => wsSend(m), self: () => state.me,
+      onShape: (kind, a, b, e) => {
+        features.onShape(kind, a, b, e);
+        if (kind === 'blur' || kind === 'spot') { overlay.setTool('none'); renderDock(); }
+      },
     });
   }
   renderAll();
@@ -365,6 +371,7 @@ function connect() {
 function wsSend(m) { if (state.ws?.readyState === 1) state.ws.send(JSON.stringify(m)); }
 
 function handle(m) {
+  if (features.onMessage(m)) return;
   switch (m.t) {
     case 'welcome': {
       const wasPresenting = !!state.localStream;
@@ -411,6 +418,7 @@ function handle(m) {
       }
       saveRecent(state.room);
       renderAll();
+      features.onWelcome(m);
       break;
     }
     case 'error': {
@@ -467,6 +475,7 @@ function handle(m) {
         toast(m.peer.name + ' entrou', m.peer.color);
         sysChat(m.peer.name + ' entrou');
       }
+      features.onPeerJoined(m.peer);
       // Quem voltou com a conexão de vídeo ainda viva não precisa renegociar.
       if (amPresenter() && state.localStream && !pcHealthy(m.peer.id)) connectTo(m.peer.id);
       renderAll();
@@ -482,6 +491,7 @@ function handle(m) {
       state.peers.delete(m.id);
       state.presentReqs.delete(m.id);
       state.recordingIds.delete(m.id);
+      features.onPeerLeft(m.id);
       renderRequests();
       renderRecNotice();
       closePc(m.id);
@@ -528,7 +538,8 @@ function onSettings(next, by) {
     if (s.chat !== prev.chat) changes.push(s.chat ? 'Chat liberado' : 'Chat desativado pelo anfitrião');
     if (changes.length) { toast(changes.join(' · '), 'var(--muted)', 3500); sysChat(changes.join(' · ')); }
   }
-  if (!inkAllowed() && overlay.getTool() !== 'none') overlay.setTool('none');
+  if (!inkAllowed() && overlay.getTool() !== 'none' && !['blur', 'spot'].includes(overlay.getTool())) overlay.setTool('none');
+  features.onSettings(prev);
   renderAll();
   if (!el.popover.hidden && el.popover.classList.contains('sec')) el.popover.innerHTML = securityMenu();
 }
@@ -636,6 +647,7 @@ async function connectTo(pid, retry = false) {
   for (const track of state.localStream.getTracks()) pc.addTrack(track, state.localStream);
   preferCodecs(pc);
   await applyBitrate(pc);
+  await features.afterConnect(pc);
   try {
     const offer = await pc.createOffer();
     await pc.setLocalDescription(offer);
@@ -760,6 +772,7 @@ async function startShare() {
   try { stream = await getScreen(); }
   catch (err) { if (err.name !== 'NotAllowedError') toast('Falha ao capturar a tela', 'var(--danger)'); return; }
   setLocalStream(stream);
+  features.onShareStart();
   if (state.presenter && state.presenter !== state.me.id) toast('Você assumiu a transmissão', state.me.color);
   wsSend({ t: 'present' });
 }
@@ -778,6 +791,7 @@ function stopShare(notify = true) {
   if (!state.localStream) return;
   state.localStream.getTracks().forEach((t) => t.stop());
   state.localStream = null;
+  features.onShareStop();
   closeAllPcs();
   detachVideo();
   if (state.recorder) stopRecording();
@@ -804,6 +818,7 @@ async function switchSource() {
   } else {
     for (const pid of state.peers.keys()) connectTo(pid);
   }
+  await features.onSourceChanged();
   toast('Fonte trocada', state.me.color);
   renderAll();
 }
@@ -844,6 +859,7 @@ function attachVideo(stream, local) {
     if (!local && stream.getAudioTracks().length) $('#unmute').hidden = false;
   });
   renderAll();
+  features.onVideo();
 }
 function detachVideo() {
   if (document.pictureInPictureElement) document.exitPictureInPicture().catch(() => {});
@@ -853,6 +869,7 @@ function detachVideo() {
   $('#unmute').hidden = true;
   $('#stats').hidden = true;
   renderAll();
+  features.onVideo();
 }
 $('#unmute').addEventListener('click', () => { el.video.muted = false; el.video.play(); $('#unmute').hidden = true; });
 el.video.addEventListener('resize', () => { renderStage(); overlay?.invalidate(); });
@@ -988,6 +1005,11 @@ function setTool(t) {
   if (next === 'none') wsSend({ t: 'pointer', x: null });
   renderDock();
 }
+function setToolDirect(tl) {
+  if (!['blur', 'spot', 'none'].includes(tl) && !inkAllowed()) { toast('Tinta e ponteiro desativados pelo anfitrião', 'var(--muted)'); return; }
+  overlay.setTool(tl);
+  renderDock();
+}
 function clearInk() {
   if (!inkAllowed()) return;
   overlay.clear();
@@ -1035,6 +1057,7 @@ function leaveRoom() {
   setPanel(false);
   closePopover();
   if ($('#invite-dialog').open) $('#invite-dialog').close();
+  features.onLeave();
 }
 
 // ---------------------------------------------------------------------------
@@ -1058,11 +1081,13 @@ function linkify(text) {
   return frag;
 }
 function addChat(m) {
+  features.onChat(m);
   state.lastChatTs = Math.max(state.lastChatTs || 0, m.ts || 0);
   $('.chat-empty', el.chatList)?.remove();
   const li = document.createElement('li');
   const who = document.createElement('div');
   who.className = 'who';
+  who.setAttribute('translate', 'no');
   who.style.color = m.color;
   who.textContent = m.from === state.me.id ? `${m.name} (você)` : m.name;
   const time = document.createElement('time');
@@ -1084,6 +1109,18 @@ function addChat(m) {
   }
 }
 // Mantém o DOM leve em salas longas.
+/** Itens de chat especiais (ex.: arquivo) com a mesma lógica de não lidas. */
+function appendChatNode(li, m) {
+  $('.chat-empty', el.chatList)?.remove();
+  el.chatList.append(li);
+  trimChat();
+  el.chatList.scrollTop = el.chatList.scrollHeight;
+  if (m.from !== state.me.id && !(state.panelOpen && state.panelTab === 'chat')) {
+    state.unread++;
+    renderBadge();
+    if (!state.panelOpen) toast(m.name + ': ' + (m.file || ''), m.color);
+  }
+}
 function trimChat() {
   while (el.chatList.children.length > 200) el.chatList.firstElementChild.remove();
 }
@@ -1268,6 +1305,8 @@ function renderPeople() {
     a.className = `avatar${p.id && p.id === state.presenter ? ' presenting' : ''}${p.away ? ' away' : ''}`;
     a.style.background = p.color;
     a.textContent = initials(p.name);
+    a.dataset.sid = p.me ? state.me.id : p.id;
+    a.setAttribute('translate', 'no');
     a.title = p.me ? `${p.name} (você)` : p.name;
     av.append(a);
   });
@@ -1289,22 +1328,24 @@ function renderPeople() {
       : p.host ? '<span class="tag host">' + icons.crown + ' anfitrião</span>'
       : '<span class="tag">' + (p.canPresent ? 'pode transmitir' : 'assistindo') + '</span>';
     const acts = state.me.host && !p.me
-      ? '<span class="pacts">' +
+      ? '<span class="pacts">' + features.peopleActs(p) +
           (p.host ? '' : '<button class="icon-btn ' + (p.canPresent ? 'on' : '') + '" data-pa="grant" data-id="' + esc(p.id) + '" title="' + (p.canPresent ? 'Revogar transmissão' : 'Permitir transmitir') + '">' + icons.screen + '</button>') +
           '<button class="icon-btn kick" data-pa="kick" data-id="' + esc(p.id) + '" title="Remover da sala">' + icons.userX + '</button>' +
         '</span>'
       : '';
     if (p.away) li.className = 'away';
-    li.innerHTML = '<span class="avatar" style="background:' + p.color + '">' + esc(initials(p.name)) + '</span>' +
-      '<span class="pinfo"><span>' + esc(p.name) + (p.me ? ' <span class="muted">(você)</span>' : '') + '</span>' +
+    li.innerHTML = '<span class="avatar" data-sid="' + esc(p.me ? state.me.id : p.id) + '" style="background:' + p.color + '" translate="no">' + esc(initials(p.name)) + '</span>' +
+      '<span class="pinfo"><span><span translate="no">' + esc(p.name) + '</span>' + (p.me ? ' <span class="muted">(você)</span>' : '') + features.peopleExtras(p) + '</span>' +
       (sas ? '<small title="Código de verificação">🔒 ' + sas + '</small>' : '') + '</span>' +
-      tag + acts;
+      tag + (acts || (!state.me.host ? features.peopleActs(p) : ''));
     list.append(li);
   }
+  features.paintSpeaking();
 }
 
 $('#people-list').addEventListener('click', (e) => {
   const b = e.target.closest('[data-pa]');
+  if (b?.dataset.pa === 'lower') { features.lowerHand(b.dataset.id); return; }
   if (!b || !state.me.host) return;
   const p = state.peers.get(b.dataset.id);
   if (!p) return;
@@ -1328,7 +1369,8 @@ function renderRequests() {
     '<button class="btn btn-ghost" data-req="' + kind + '-no" data-id="' + esc(p.id) + '">Recusar</button>' +
     '<button class="btn btn-primary" data-req="' + kind + '-yes" data-id="' + esc(p.id) + '">' + (kind === 'knock' ? 'Aceitar' : 'Permitir') + '</button>' +
     '</div>';
-  box.innerHTML = [...state.knocks.values()].map((p) => card(p, 'knock')).join('') +
+  box.innerHTML = (state.knocks.size > 1 ? '<button class="btn btn-primary req-all" data-req="all">' + t('Aceitar todos') + ' (' + state.knocks.size + ')</button>' : '') +
+    [...state.knocks.values()].map((p) => card(p, 'knock')).join('') +
     [...state.presentReqs.values()].map((p) => card(p, 'present')).join('');
   const total = state.knocks.size + state.presentReqs.size;
   if (total) document.title = '(' + total + ') ' + fmtCode(state.room) + ' · GSHARE';
@@ -1336,6 +1378,7 @@ function renderRequests() {
 $('#requests').addEventListener('click', (e) => {
   const b = e.target.closest('[data-req]');
   if (!b) return;
+  if (b.dataset.req === 'all') { wsSend({ t: 'admit-all' }); state.knocks.clear(); renderRequests(); return; }
   const id = b.dataset.id;
   const [kind, ans] = b.dataset.req.split('-');
   if (kind === 'knock') { wsSend({ t: 'admit', id, allow: ans === 'yes' }); state.knocks.delete(id); }
@@ -1352,7 +1395,7 @@ function renderDock() {
   if (!overlay) return;
   const sharing = !!state.localStream;
   const tool = overlay.getTool();
-  const hasVideo = el.video.classList.contains('on');
+  const fx = features.dock();
   el.dock.innerHTML = [
     sharing
       ? dockBtn({ id: 'share', icon: icons.stop, tip: 'Parar transmissão', key: 'S', cls: 'primary live', label: 'Parar' })
@@ -1360,19 +1403,20 @@ function renderDock() {
         ? dockBtn({ id: 'share', icon: icons.screen, tip: 'Compartilhar tela', key: 'S', cls: 'primary', label: 'Compartilhar', disabled: !CAN_SHARE || state.waiting })
         : dockBtn({ id: 'share', icon: icons.hand, tip: 'Pedir ao anfitrião para transmitir', key: 'S', cls: 'primary', label: 'Pedir para transmitir', disabled: !CAN_SHARE }),
     sharing ? dockBtn({ id: 'swap', icon: icons.swap, tip: 'Trocar fonte' }) : '',
-    sharing ? dockBtn({ id: 'quality', icon: icons.sliders, tip: `Qualidade: ${QUALITY[state.quality].label}` }) : '',
+    fx.present,
+    '<span class="sep"></span>',
+    fx.media,
     '<span class="sep"></span>',
     dockBtn({ id: 'pointer', icon: icons.pointer, tip: inkAllowed() ? 'Ponteiro laser' : 'Desativado pelo anfitrião', key: 'P', active: tool === 'pointer', disabled: !inkAllowed() }),
-    dockBtn({ id: 'pen', icon: icons.pen, tip: inkAllowed() ? 'Tinta' : 'Desativado pelo anfitrião', key: 'D', active: tool === 'pen', disabled: !inkAllowed() }),
+    dockBtn({ id: 'pen', icon: icons.pen, tip: inkAllowed() ? 'Tinta' : 'Desativado pelo anfitrião', key: 'D', active: fx.penActive, disabled: !inkAllowed() }),
     dockBtn({ id: 'react', icon: icons.smile, tip: reactAllowed() ? 'Reagir' : 'Desativado pelo anfitrião', key: '1–8', disabled: !reactAllowed() }),
+    fx.hand,
     '<span class="sep"></span>',
-    dockBtn({ id: 'invite', icon: icons.userPlus, tip: 'Convidar', key: 'I' }),
+    dockBtn({ id: 'invite', icon: icons.userPlus, tip: 'Convidar', key: 'I', cls: 'opt-hide' }),
     dockBtn({ id: 'security', icon: icons.shield, tip: state.me.host ? 'Segurança da sala' : 'Segurança', key: 'K', active: state.settings.locked || state.settings.lobby }),
     dockBtn({ id: 'chat', icon: icons.chat, tip: 'Chat', key: 'C', active: state.panelOpen, dot: state.unread > 0 }),
-    dockBtn({ id: 'record', icon: icons.record, tip: state.recorder ? 'Parar gravação' : 'Gravar', key: 'R', active: !!state.recorder, disabled: !hasVideo && !state.recorder, cls: 'opt-hide' }),
-    dockBtn({ id: 'snap', icon: icons.camera, tip: 'Capturar imagem', key: 'T', disabled: !hasVideo, cls: 'opt-hide' }),
-    dockBtn({ id: 'pip', icon: icons.pip, tip: 'Picture-in-picture', disabled: !hasVideo || !document.pictureInPictureEnabled, cls: 'opt-hide' }),
-    dockBtn({ id: 'full', icon: icons.expand, tip: 'Tela cheia', key: 'F' }),
+    fx.more,
+    dockBtn({ id: 'full', icon: icons.expand, tip: 'Tela cheia', key: 'F', cls: 'opt-hide' }),
     '<span class="sep"></span>',
     dockBtn({ id: 'leave', icon: icons.leave, tip: 'Sair da sala', cls: 'danger' }),
   ].join('');
@@ -1384,7 +1428,7 @@ const ACTIONS = {
   quality: (btn) => openPopover(btn, qualityMenu()),
   pointer: () => setTool('pointer'),
   pen: (btn) => {
-    if (overlay.getTool() === 'pen') openPopover(btn, penMenu());
+    if (['pen', 'arrow', 'rect', 'text', 'step'].includes(overlay.getTool())) openPopover(btn, features.shapesMenu(penMenu()), 'shapes');
     else setTool('pen');
   },
   react: (btn) => openPopover(btn, reactMenu()),
@@ -1401,13 +1445,13 @@ el.dock.addEventListener('click', (e) => {
   const b = e.target.closest('[data-act]');
   if (!b) return;
   const act = b.dataset.act;
-  if (!['quality', 'react', 'pen', 'security'].includes(act)) closePopover();
-  const fn = ACTIONS[act];
+  if (!['quality', 'react', 'pen', 'security', 'present', 'more'].includes(act)) closePopover();
+  const fn = ACTIONS[act] || features.actions[act];
   if (fn) fn(b);
 });
 el.dock.addEventListener('contextmenu', (e) => {
   const b = e.target.closest('[data-act="pen"]');
-  if (b) { e.preventDefault(); openPopover(b, penMenu()); }
+  if (b) { e.preventDefault(); openPopover(b, features.shapesMenu(penMenu()), 'shapes'); }
 });
 
 // ---------------------------------------------------------------------------
@@ -1444,6 +1488,7 @@ function securityMenu() {
       row('ink', 'Tinta e ponteiro dos outros', s.ink) +
       row('reactions', 'Reações', s.reactions) +
       row('chat', 'Chat', s.chat) +
+      features.securityRows(row) +
       (state.presenter && state.presenter !== state.me.id ? '<button class="opt" data-stop><span>Encerrar transmissão atual</span><small>' + esc(state.peers.get(state.presenter)?.name || '') + '</small></button>' : '') +
       '<hr/>';
   } else {
@@ -1452,6 +1497,7 @@ function securityMenu() {
   }
   html += '<h6>Privacidade</h6>' +
     '<button class="opt" data-relay ' + (state.turn ? '' : 'disabled') + '><span>Ocultar meu IP (via relay)</span>' + sw(state.relay && state.turn) + '</button>' +
+    features.privacyRows(sw) +
     '<p class="note">' + (state.turn ? 'Sua conexão passa por um servidor TURN; os outros não veem seu IP. Vale para as próximas conexões.' : 'Indisponível: o servidor não tem TURN configurado.') + '</p>';
   const sas = !state.localStream && state.presenter ? state.sas.get(state.presenter) : null;
   html += '<h6>Verificação</h6>' + (sas
@@ -1492,6 +1538,7 @@ el.popover.addEventListener('click', (e) => {
     wsSend({ t: 'settings', settings: patch });
     return;
   }
+  if (e.target.closest('[data-gaze]')) { features.toggleGaze(); el.popover.innerHTML = securityMenu(); return; }
   if (e.target.closest('[data-stop]') && state.me.host) { wsSend({ t: 'stop-presenter' }); closePopover(); return; }
   if (e.target.closest('[data-relay]') && state.turn) {
     state.relay = !state.relay;
@@ -1581,6 +1628,7 @@ window.addEventListener('keydown', (e) => {
   }
   if (isTyping() || e.ctrlKey || e.metaKey || e.altKey) return;
   const k = e.key.toLowerCase();
+  if (features.keydown(e, k)) return;
   const map = {
     s: ACTIONS.share, p: () => setTool('pointer'), d: () => setTool('pen'), e: clearInk,
     c: ACTIONS.chat, i: () => openInvite(), k: () => { const b = $('[data-act="security"]'); if (b) openPopover(b, securityMenu(), 'sec'); }, f: toggleFullscreen, r: toggleRecording, t: snapshot, l: copyLink, '?': openPalette,
@@ -1647,4 +1695,28 @@ setInterval(updateStats, 2000);
 // ---------------------------------------------------------------------------
 fetch('/config.json').then((r) => r.json()).then((c) => { if (c?.iceServers?.length && !state.me.id) state.config.iceServers = c.iceServers; }).catch(() => {});
 window.addEventListener('beforeunload', () => { state.leaving = true; state.ws?.close(); });
+window.addEventListener('keyup', (e) => { if (!el.room.hidden && !isTyping()) features.keyup(e); });
+
+// API para os recursos plugáveis (features.js)
+const app = {
+  state, el, $, esc, icons,
+  wsSend, toast, sysChat, renderAll, renderDock, renderPeople, openPopover, closePopover,
+  makeCompositor, download, fmtCode, dockBtn, qualityMenu, setToolDirect, snapshot, togglePip, appendChatNode,
+  overlay: () => overlay,
+  toggleRecording: () => toggleRecording(),
+};
+const features = createFeatures(app);
+if (location.hostname === 'localhost') window.__gs = { state, features, app }; // depuração local
+COMMANDS.splice(COMMANDS.length - 1, 0, ...features.commands());
+
+// tema, idioma, instalação
+features.setTheme(localStorage.getItem('gshare:theme') || (matchMedia('(prefers-color-scheme: light)').matches ? 'light' : 'dark'));
+startI18n();
+const langBtn = $('#land-lang');
+const paintLang = () => { langBtn.textContent = getLang().toUpperCase(); };
+paintLang();
+langBtn.addEventListener('click', () => { setLang(LANGS[(LANGS.indexOf(getLang()) + 1) % LANGS.length]); paintLang(); renderRecent(); });
+$('#land-theme').addEventListener('click', () => features.toggleTheme());
+if ('serviceWorker' in navigator && location.protocol === 'https:') navigator.serviceWorker.register('/sw.js').catch(() => {});
+
 route();

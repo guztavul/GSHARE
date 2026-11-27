@@ -1,4 +1,5 @@
-// Camada interativa sobre a tela: ponteiros laser, pings e tinta efêmera.
+// Camada interativa sobre a tela: ponteiros laser, pings, tinta efêmera e formas
+// (seta, retângulo, nota, número de passo) + ferramentas de área (borrar, holofote).
 // Coordenadas trafegam normalizadas (0..1) em relação à área visível do vídeo,
 // então todos veem o mesmo ponto independentemente do tamanho da janela.
 
@@ -9,7 +10,11 @@ const TRAIL = 14;
 const SEND_MS = 50;        // ponteiro: 20 msg/s no máximo
 const SEND_MIN_DELTA = 0.0015; // ignora tremidas menores que ~0,15% da tela
 
-export function createOverlay({ canvas, video, stage, send, self }) {
+const DRAG_TOOLS = ['arrow', 'rect', 'blur', 'spot'];
+const CLICK_TOOLS = ['text', 'step'];
+const PRIVATE_TOOLS = ['blur', 'spot']; // não enviam ponteiro
+
+export function createOverlay({ canvas, video, stage, send, self, onShape }) {
   const ctx = canvas.getContext('2d');
   let tool = 'none';
   let color = self().color;
@@ -22,6 +27,10 @@ export function createOverlay({ canvas, video, stage, send, self }) {
   const strokes = new Map();
   /** @type {{x:number,y:number,color:string,t:number}[]} */
   const pings = [];
+  /** formas persistentes até limpar: id -> {kind,a,b,text,n,color} */
+  const shapes = new Map();
+  let zones = [];      // áreas borradas (só desenhadas para o apresentador)
+  let drag = null;     // { kind, a, b }
 
   function resize() {
     dpr = Math.min(window.devicePixelRatio || 1, 2);
@@ -42,10 +51,11 @@ export function createOverlay({ canvas, video, stage, send, self }) {
 
   function toNorm(e) {
     const b = canvas.getBoundingClientRect();
+    const k = b.width / (canvas.clientWidth || 1) || 1; // compensa o zoom local
     const r = contentRect();
     return {
-      x: (e.clientX - b.left - r.x) / r.w,
-      y: (e.clientY - b.top - r.y) / r.h,
+      x: ((e.clientX - b.left) / k - r.x) / r.w,
+      y: ((e.clientY - b.top) / k - r.y) / r.h,
     };
   }
 
@@ -90,6 +100,8 @@ export function createOverlay({ canvas, video, stage, send, self }) {
   canvas.addEventListener('pointermove', (e) => {
     if (tool === 'none') return;
     const { x, y } = toNorm(e);
+    if (drag) { drag.b = [x, y]; invalidate(); }
+    if (PRIVATE_TOOLS.includes(tool)) return;
     const me = self();
     updatePointer('me', x, y, me.name, color, true);
     const now = performance.now();
@@ -117,10 +129,20 @@ export function createOverlay({ canvas, video, stage, send, self }) {
       pings.push({ x, y, color, t: performance.now() });
       invalidate();
       send({ t: 'pointer', x: +x.toFixed(4), y: +y.toFixed(4), color, ping: true });
+    } else if (DRAG_TOOLS.includes(tool)) {
+      drag = { kind: tool, a: [x, y], b: [x, y] };
+    } else if (CLICK_TOOLS.includes(tool)) {
+      onShape?.(tool, [x, y], null, e);
     }
   });
 
-  const endStroke = () => {
+  const endStroke = (e) => {
+    if (drag) {
+      const d = drag;
+      drag = null;
+      invalidate();
+      if (e?.type === 'pointerup' && (Math.abs(d.a[0] - d.b[0]) > 0.01 || Math.abs(d.a[1] - d.b[1]) > 0.01)) onShape?.(d.kind, d.a, d.b, e);
+    }
     if (!drawing) return;
     flushInk();
     drawing = null;
@@ -174,6 +196,20 @@ export function createOverlay({ canvas, video, stage, send, self }) {
     }
     target.globalAlpha = 1;
     target.shadowBlur = 0;
+
+    // formas
+    for (const s of shapes.values()) drawShape(target, s, X, Y, scale, r);
+    // áreas borradas (contorno local) e prévia do arraste
+    if (target === ctx) {
+      for (const z of zones) drawZone(target, X(z.x), Y(z.y), z.w * r.w * scale, z.h * r.h * scale, scale, '#ff4d4d', 'borrado para todos');
+      if (drag) {
+        const x0 = Math.min(drag.a[0], drag.b[0]), y0 = Math.min(drag.a[1], drag.b[1]);
+        const w = Math.abs(drag.a[0] - drag.b[0]), hh = Math.abs(drag.a[1] - drag.b[1]);
+        if (drag.kind === 'blur') drawZone(target, X(x0), Y(y0), w * r.w * scale, hh * r.h * scale, scale, '#ff4d4d', 'borrar');
+        else if (drag.kind === 'spot') drawZone(target, X(x0), Y(y0), w * r.w * scale, hh * r.h * scale, scale, '#c8ff3d', 'holofote');
+        else drawShape(target, { kind: drag.kind, a: drag.a, b: drag.b, color }, X, Y, scale, r);
+      }
+    }
 
     // pings
     for (let i = pings.length - 1; i >= 0; i--) {
@@ -250,6 +286,66 @@ export function createOverlay({ canvas, video, stage, send, self }) {
     return busy;
   }
 
+  function drawZone(c, x, y, w, hh, scale, col, label) {
+    c.save();
+    c.setLineDash([6 * scale, 5 * scale]);
+    c.lineWidth = 2 * scale;
+    c.strokeStyle = col;
+    c.fillStyle = col + '22';
+    c.fillRect(x, y, w, hh);
+    c.strokeRect(x, y, w, hh);
+    c.setLineDash([]);
+    c.font = '600 ' + 11 * scale + 'px Inter, system-ui, sans-serif';
+    c.fillStyle = col;
+    c.fillText(label, x + 6 * scale, y + 15 * scale);
+    c.restore();
+  }
+
+  function drawShape(c, s, X, Y, scale) {
+    const ax = X(s.a[0]), ay = Y(s.a[1]);
+    c.save();
+    c.strokeStyle = s.color;
+    c.fillStyle = s.color;
+    c.lineWidth = 3.5 * scale;
+    c.lineCap = 'round';
+    c.lineJoin = 'round';
+    if (s.kind === 'arrow' && s.b) {
+      const bx = X(s.b[0]), by = Y(s.b[1]);
+      const ang = Math.atan2(by - ay, bx - ax), hl = 16 * scale;
+      c.beginPath(); c.moveTo(ax, ay); c.lineTo(bx, by); c.stroke();
+      c.beginPath();
+      c.moveTo(bx, by);
+      c.lineTo(bx - hl * Math.cos(ang - 0.45), by - hl * Math.sin(ang - 0.45));
+      c.lineTo(bx - hl * Math.cos(ang + 0.45), by - hl * Math.sin(ang + 0.45));
+      c.closePath(); c.fill();
+    } else if (s.kind === 'rect' && s.b) {
+      const bx = X(s.b[0]), by = Y(s.b[1]);
+      roundRect(c, Math.min(ax, bx), Math.min(ay, by), Math.abs(bx - ax), Math.abs(by - ay), 6 * scale);
+      c.stroke();
+    } else if (s.kind === 'text' && s.text) {
+      c.font = '600 ' + 14 * scale + 'px Inter, system-ui, sans-serif';
+      const lines = String(s.text).slice(0, 140).match(/.{1,28}(\s|$)/g) || [s.text];
+      const lw = Math.max(...lines.map((l) => c.measureText(l.trim()).width));
+      const pad = 10 * scale, lh = 19 * scale;
+      c.shadowColor = 'rgba(0,0,0,.35)'; c.shadowBlur = 12 * scale;
+      roundRect(c, ax, ay, lw + pad * 2, lines.length * lh + pad * 1.4, 8 * scale);
+      c.fill();
+      c.shadowBlur = 0;
+      c.fillStyle = '#0a0a0b';
+      lines.forEach((l, i) => c.fillText(l.trim(), ax + pad, ay + pad + 4 * scale + (i + 0.6) * lh));
+    } else if (s.kind === 'step') {
+      const rr = 14 * scale;
+      c.shadowColor = s.color; c.shadowBlur = 10 * scale;
+      c.beginPath(); c.arc(ax, ay, rr, 0, Math.PI * 2); c.fill();
+      c.shadowBlur = 0;
+      c.fillStyle = '#0a0a0b';
+      c.font = '700 ' + 14 * scale + 'px Inter, system-ui, sans-serif';
+      c.textAlign = 'center'; c.textBaseline = 'middle';
+      c.fillText(String(s.n ?? ''), ax, ay + 0.5 * scale);
+    }
+    c.restore();
+  }
+
   function roundRect(c, x, y, w, h, r) {
     c.beginPath();
     c.moveTo(x + r, y);
@@ -288,10 +384,19 @@ export function createOverlay({ canvas, video, stage, send, self }) {
       if (typeof msg.id !== 'string' || !Array.isArray(msg.pts)) return;
       addInk(msg.id, msg.pts.slice(0, 500), typeof msg.color === 'string' ? msg.color : '#c8ff3d', !!msg.keep);
     },
-    clear() { strokes.clear(); pings.length = 0; invalidate(); },
+    clear() { strokes.clear(); shapes.clear(); pings.length = 0; invalidate(); },
     removePeer(id) { pointers.delete(id); invalidate(); },
     invalidate,
-    isEmpty: () => !strokes.size && !pointers.size && !pings.length,
+    isEmpty: () => !strokes.size && !pointers.size && !pings.length && !shapes.size,
+    addShape(s) {
+      if (!s || typeof s.id !== 'string' || !Array.isArray(s.a)) return;
+      shapes.set(s.id, { kind: s.kind, a: s.a, b: s.b || null, text: s.text, n: s.n, color: typeof s.color === 'string' ? s.color : '#c8ff3d' });
+      if (shapes.size > 200) shapes.delete(shapes.keys().next().value);
+      invalidate();
+    },
+    setZones(z) { zones = z || []; invalidate(); },
+    normFromEvent: toNorm,
+    contentRect: () => contentRect(),
     /** Renderiza tinta/ponteiros num contexto externo do tamanho do vídeo (captura/gravação). */
     renderTo(target, w, h) { render(target, w, h, 1, { x: 0, y: 0, w, h }); },
     destroy() { cancelAnimationFrame(raf); },

@@ -20,6 +20,9 @@ export function startField(canvas) {
     mouse.x += (mouse.tx - mouse.x) * 0.12;
     mouse.y += (mouse.ty - mouse.y) * 0.12;
     ctx.clearRect(0, 0, w, h);
+    const light = document.documentElement.dataset.theme === 'light';
+    const acc = light ? '79,122,0' : '200,255,61';
+    const base = light ? '10,10,11' : '255,255,255';
     for (let y = GAP / 2; y < h; y += GAP) {
       for (let x = GAP / 2; x < w; x += GAP) {
         const dx = x - mouse.x, dy = y - mouse.y;
@@ -31,8 +34,8 @@ export function startField(canvas) {
         const py = y + (d ? (dy / d) * push : 0);
         const r = 0.8 + k * 2.2 + Math.max(0, wave) * 0.35;
         ctx.fillStyle = k > 0.02
-          ? `rgba(200,255,61,${0.15 + k * 0.85})`
-          : `rgba(255,255,255,${0.07 + Math.max(0, wave) * 0.05})`;
+          ? `rgba(${acc},${0.15 + k * 0.85})`
+          : `rgba(${base},${0.07 + Math.max(0, wave) * 0.05})`;
         ctx.beginPath();
         ctx.arc(px, py, r, 0, Math.PI * 2);
         ctx.fill();

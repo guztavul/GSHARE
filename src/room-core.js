@@ -20,18 +20,21 @@ const RECONNECT_GRACE_MS = 5 * 60 * 1000; // estado da sala sobrevive a quedas g
 export const AWAY_GRACE_MS = 20 * 1000;    // quem cai tem 20s para voltar sem "sair" da sala
 
 export const DEFAULT_SETTINGS = Object.freeze({
-  lobby: false,     // sala de espera: anfitrião aprova cada entrada
+  lobby: true,      // sala de espera: anfitrião aprova cada entrada (padrão: ligado)
   locked: false,    // ninguém novo entra
   present: 'host',  // 'host' = só anfitrião e quem ele liberar; 'all' = todos
   ink: true,        // tinta e ponteiro dos participantes
   reactions: true,
   chat: true,
+  voice: true,      // participantes podem usar microfone/câmera
 });
 
 export const clean = (s, max) => String(s ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, max);
 const isColor = (c) => typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c);
 const randomHex = (bytes) => [...crypto.getRandomValues(new Uint8Array(bytes))].map((b) => b.toString(16).padStart(2, '0')).join('');
-const pub = (d) => ({ id: d.id, name: d.name, color: d.color, host: !!d.host, canPresent: !!d.canPresent });
+const pub = (d) => ({ id: d.id, name: d.name, color: d.color, host: !!d.host, canPresent: !!d.canPresent, mic: !!d.mic, cam: !!d.cam, hand: !!d.hand });
+const num = (v, lo = 0, hi = 1) => Number.isFinite(v) ? Math.min(hi, Math.max(lo, v)) : null;
+const pt = (p) => (Array.isArray(p) && num(p[0], -1, 2) !== null && num(p[1], -1, 2) !== null ? [num(p[0], -1, 2), num(p[1], -1, 2)] : null);
 
 /** Token bucket. Retorna os tokens restantes após consumir 1 (negativo = estourou). */
 function take(rl, key, cap, perSec) {
@@ -56,6 +59,7 @@ function freshState() {
     hostKey: randomHex(16), presenter: null, settings: { ...DEFAULT_SETTINGS }, chat: [], recording: [],
     sessions: {}, // id -> { token, name, color, host, canPresent, joinedAt } (retomada após queda)
     away: {},     // id -> timestamp da queda
+    paused: false, spot: null, hands: [], poll: null,
   };
 }
 function upgrade(st) {
@@ -63,6 +67,11 @@ function upgrade(st) {
   st.sessions ||= {};
   st.away ||= {};
   st.recording ||= [];
+  st.hands ||= [];
+  st.settings = { ...DEFAULT_SETTINGS, ...st.settings };
+  if (st.poll === undefined) st.poll = null;
+  if (st.spot === undefined) st.spot = null;
+  st.paused = !!st.paused;
   return st;
 }
 
@@ -118,10 +127,22 @@ export class RoomCore {
   }
 
   canPresent(d, st) { return d.host || d.canPresent || st.settings.present === 'all'; }
+  canTalk(d, st) { return d.host || st.settings.voice; }
+
+  pollPublic(st) {
+    const p = st.poll;
+    if (!p) return null;
+    const counts = p.opts.map(() => 0);
+    for (const v of Object.values(p.votes)) if (counts[v] !== undefined) counts[v]++;
+    return { id: p.id, q: p.q, opts: p.opts, counts, open: p.open, by: p.by };
+  }
+  sendHands(st) { this.sendAll({ t: 'hands', list: st.hands }); }
 
   async setPresenter(st, id) {
     if (st.presenter === id) return;
     st.presenter = id;
+    st.paused = false;
+    st.spot = null;
     await this.commit();
     this.sendAll({ t: 'presenter', id });
   }
@@ -177,6 +198,122 @@ export class RoomCore {
         return;
       }
 
+      // ------- voz/câmera/arquivos: sinalização entre quaisquer participantes -------
+      case 'talk': {
+        const target = this.find(msg.to);
+        if (!target || target.data.status !== 'joined' || target.data.id === d.id) return;
+        if (msg.file ? (!st.settings.chat && !host) : (!this.canTalk(d, st) && !this.canTalk(target.data, st))) return;
+        if (take(peer.rl, 'talk', 200, 50) < 0) return;
+        this.send(target, { t: 'talk', from: d.id, data: msg.data });
+        return;
+      }
+      case 'media': {
+        d.mic = !!msg.mic && this.canTalk(d, st);
+        d.cam = !!msg.cam && this.canTalk(d, st);
+        this.io.save(peer);
+        this.sendAll({ t: 'peer-updated', peer: pub(d) });
+        return;
+      }
+      case 'file-offer': {
+        if (!st.settings.chat && !host) return;
+        if (take(peer.rl, 'file', 5, 0.2) < 0) return;
+        const size = Number(msg.size);
+        if (!Number.isFinite(size) || size <= 0 || size > 512 * 1024 * 1024) return;
+        this.sendAll({
+          t: 'file-offer', from: d.id, name: d.name, color: d.color, ts: Date.now(),
+          fid: clean(msg.fid, 24), file: clean(msg.file, 120), size, mime: clean(msg.mime, 80),
+        });
+        return;
+      }
+
+      // ------- apresentação -------
+      case 'paused': {
+        if (st.presenter !== d.id) return;
+        st.paused = !!msg.on;
+        await this.commit();
+        this.sendAll({ t: 'paused', on: st.paused }, d.id);
+        return;
+      }
+      case 'spot': {
+        if (st.presenter !== d.id) return;
+        const r = msg.rect;
+        st.spot = r && [r.x, r.y, r.w, r.h].every((v) => Number.isFinite(v))
+          ? { x: num(r.x), y: num(r.y), w: num(r.w, 0.02), h: num(r.h, 0.02) } : null;
+        await this.commit();
+        this.sendAll({ t: 'spot', rect: st.spot }, d.id);
+        return;
+      }
+      case 'gaze': {
+        // Posição do mouse dos espectadores para o mapa de atenção (anônima, só para o apresentador).
+        if (!st.presenter || st.presenter === d.id || msg.off) return;
+        if (take(peer.rl, 'gaze', 6, 5) < 0) return;
+        const x = num(msg.x), y = num(msg.y);
+        if (x === null || y === null) return;
+        const target = this.find(st.presenter);
+        if (target) this.send(target, { t: 'gaze', x, y });
+        return;
+      }
+
+      // ------- mão levantada e enquetes -------
+      case 'hand': {
+        if (take(peer.rl, 'hand', 4, 0.5) < 0) return;
+        const up = !!msg.up;
+        st.hands = st.hands.filter((x) => x !== d.id);
+        if (up) st.hands.push(d.id);
+        d.hand = up;
+        this.io.save(peer);
+        await this.commit();
+        this.sendHands(st);
+        return;
+      }
+      case 'lower-hand': {
+        if (!host && st.presenter !== d.id) return;
+        st.hands = st.hands.filter((x) => x !== msg.id);
+        const target = this.find(msg.id);
+        if (target) { target.data.hand = false; this.io.save(target); }
+        await this.commit();
+        this.sendHands(st);
+        return;
+      }
+      case 'poll-create': {
+        if (!host && st.presenter !== d.id) return;
+        const q = clean(msg.q, 140);
+        const opts = (Array.isArray(msg.opts) ? msg.opts : []).map((o) => clean(o, 60)).filter(Boolean).slice(0, 6);
+        if (!q || opts.length < 2) return;
+        st.poll = { id: randomHex(4), q, opts, votes: {}, open: true, by: d.id };
+        await this.commit();
+        this.sendAll({ t: 'poll', poll: this.pollPublic(st) });
+        return;
+      }
+      case 'vote': {
+        const p = st.poll;
+        if (!p || !p.open || msg.pollId !== p.id) return;
+        const o = Number(msg.option);
+        if (!Number.isInteger(o) || o < 0 || o >= p.opts.length) return;
+        if (take(peer.rl, 'vote', 5, 1) < 0) return;
+        p.votes[d.id] = o;
+        await this.commit();
+        this.sendAll({ t: 'poll', poll: this.pollPublic(st) });
+        return;
+      }
+      case 'poll-close': {
+        if (!st.poll || (!host && st.poll.by !== d.id)) return;
+        if (msg.clear) st.poll = null; else st.poll.open = false;
+        await this.commit();
+        this.sendAll({ t: 'poll', poll: this.pollPublic(st) });
+        return;
+      }
+      case 'moment': {
+        if (take(peer.rl, 'moment', 6, 0.2) < 0) return;
+        this.sendAll({ t: 'moment', from: d.id, name: d.name, color: d.color, ts: Date.now(), label: clean(msg.label, 80) });
+        return;
+      }
+      case 'admit-all': {
+        if (!host) return;
+        for (const p of this.pending()) { this.sendHosts({ t: 'knock-done', id: p.data.id }); await this.admit(p, st); }
+        return;
+      }
+
       // ------- ações do anfitrião -------
       case 'grant': {
         if (!host) return;
@@ -219,7 +356,7 @@ export class RoomCore {
       case 'settings': {
         if (!host || typeof msg.settings !== 'object' || !msg.settings) return;
         const s = msg.settings, cur = st.settings;
-        for (const k of ['lobby', 'locked', 'ink', 'reactions', 'chat']) if (typeof s[k] === 'boolean') cur[k] = s[k];
+        for (const k of ['lobby', 'locked', 'ink', 'reactions', 'chat', 'voice']) if (typeof s[k] === 'boolean') cur[k] = s[k];
         if (s.present === 'host' || s.present === 'all') cur.present = s.present;
         await this.commit();
         this.sendAll({ t: 'settings', settings: cur, by: d.id });
@@ -274,6 +411,20 @@ export class RoomCore {
           t: 'draw', from: d.id, id: clean(msg.id, 40), keep: !!msg.keep,
           color: isColor(msg.color) ? msg.color : d.color,
           pts: msg.pts.slice(0, 500).filter((p) => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1])).map((p) => [p[0], p[1]]),
+        }, d.id);
+        return;
+      }
+      case 'shape': {
+        if (!st.settings.ink && !host) return;
+        if (take(peer.rl, 'shape', 10, 3) < 0) return;
+        const kinds = ['arrow', 'rect', 'text', 'step'];
+        if (!kinds.includes(msg.kind)) return;
+        const a = pt(msg.a), b = pt(msg.b);
+        if (!a) return;
+        this.sendAll({
+          t: 'shape', from: d.id, id: clean(msg.id, 40), kind: msg.kind, a, b,
+          text: clean(msg.text, 140), n: Number.isInteger(msg.n) ? Math.min(999, Math.max(0, msg.n)) : undefined,
+          color: isColor(msg.color) ? msg.color : d.color,
         }, d.id);
         return;
       }
@@ -417,6 +568,11 @@ export class RoomCore {
       settings: st.settings,
       chat: st.chat,
       recording: st.recording,
+      paused: st.paused,
+      spot: st.spot,
+      hands: st.hands,
+      poll: this.pollPublic(st),
+      myVote: st.poll ? st.poll.votes[d.id] : undefined,
       iceServers: await this.io.ice(),
     });
     this.sendAll({ t: 'peer-joined', peer: pub(d), resumed }, d.id);
@@ -474,7 +630,8 @@ export class RoomCore {
     delete st.away[id];
     const rest = this.joined().filter((p) => p.data.id !== id);
 
-    if (st.presenter === id) { st.presenter = null; this.sendAll({ t: 'presenter', id: null }, id); }
+    if (st.presenter === id) { st.presenter = null; st.paused = false; st.spot = null; this.sendAll({ t: 'presenter', id: null }, id); }
+    if (st.hands.includes(id)) { st.hands = st.hands.filter((x) => x !== id); this.sendHands(st); }
     if (st.recording.includes(id)) {
       st.recording = st.recording.filter((x) => x !== id);
       this.sendAll({ t: 'recording', id, on: false }, id);

@@ -5,4 +5,7 @@
   X-Content-Type-Options: nosniff
   Referrer-Policy: no-referrer
   Cross-Origin-Opener-Policy: same-origin
-  Permissions-Policy: display-capture=(self), fullscreen=(self), picture-in-picture=(self), camera=(), microphone=(), geolocation=()
+  Permissions-Policy: display-capture=(self), fullscreen=(self), picture-in-picture=(self), camera=(self), microphone=(self), geolocation=()
+
+/sw.js
+  Cache-Control: no-cache

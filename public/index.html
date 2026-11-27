@@ -7,6 +7,8 @@
   <meta name="description" content="Compartilhamento de tela P2P, instantâneo, sem cadastro. Ponteiros ao vivo, tinta que desaparece, reações e chat." />
   <meta name="theme-color" content="#0a0a0b" />
   <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="manifest" href="/manifest.webmanifest" />
+  <link rel="apple-touch-icon" href="/icon-192.png" />
   <link rel="stylesheet" href="/styles.css" />
   <link rel="modulepreload" href="/js/app.js" />
   <link rel="modulepreload" href="/js/icons.js" />
@@ -21,7 +23,7 @@
 
     <header class="topbar">
       <a href="/" class="brand" data-link><span class="brand-dot"></span>gshare</a>
-      <span class="muted mono small">p2p · sem cadastro · criptografado</span>
+      <span class="top-actions"><span class="muted mono small">p2p · sem cadastro · criptografado</span><button class="icon-btn" id="land-theme" title="Tema claro"><svg class="i" viewBox="0 0 24 24"><circle cx="12" cy="12" r="4"/><path d="M12 2v2M12 20v2M2 12h2M20 12h2M5 5l1.5 1.5M17.5 17.5L19 19M19 5l-1.5 1.5M6.5 17.5L5 19"/></svg></button><button class="icon-btn mono small" id="land-lang" title="Idioma" translate="no">PT</button></span>
     </header>
 
     <main class="hero">
@@ -77,8 +79,15 @@
     </header>
 
     <main id="stage" class="stage">
-      <video id="video" playsinline autoplay muted></video>
-      <canvas id="overlay"></canvas>
+      <div id="viewport" class="viewport">
+        <video id="video" playsinline autoplay muted></video>
+        <canvas id="heat" class="heat" hidden></canvas>
+        <canvas id="overlay"></canvas>
+      </div>
+      <div id="bubbles" class="bubbles" hidden></div>
+      <div id="poll" class="poll" hidden></div>
+      <button id="zoom-pill" class="pill zoom-pill mono small" hidden title="Resetar zoom"><span>100%</span> ✕</button>
+      <div id="paused-badge" class="pill paused-badge small" hidden></div>
       <div id="reactions" class="reactions" aria-hidden="true"></div>
 
       <div id="empty" class="empty">
@@ -109,6 +118,7 @@
         <ol id="chat-list" class="chat-list"></ol>
         <p id="typing" class="typing muted small" hidden></p>
         <form id="chat-form" class="chat-form" autocomplete="off">
+          <label class="icon-btn attach" title="Enviar arquivo"><input type="file" id="file-input" hidden /><svg class="i" viewBox="0 0 24 24"><path d="M21 12l-8.5 8.5a5 5 0 0 1-7-7L14 5a3.3 3.3 0 0 1 4.7 4.7L10 18.4a1.7 1.7 0 0 1-2.4-2.4l8-8"/></svg></label>
           <input id="chat-input" placeholder="Mensagem…" maxlength="600" />
           <button class="icon-btn" type="submit" title="Enviar"><svg class="i" viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-2-7-8-1z"/></svg></button>
         </form>
@@ -143,6 +153,19 @@
   <dialog id="invite-dialog" class="dialog invite-dialog">
     <button class="icon-btn dialog-x" id="invite-close" title="Fechar"><svg class="i" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
     <div id="invite-dialog-body" class="invite"></div>
+  </dialog>
+
+  <dialog id="poll-dialog" class="dialog">
+    <form method="dialog" id="poll-form">
+      <p class="eyebrow mono">// enquete</p>
+      <h3>Criar enquete</h3>
+      <label class="field"><span>Pergunta</span><input id="poll-q" maxlength="140" /></label>
+      <label class="field"><span>Opções (uma por linha)</span><textarea id="poll-opts" rows="4" maxlength="400"></textarea></label>
+      <div class="dialog-actions">
+        <button class="btn btn-ghost" value="cancel">Cancelar</button>
+        <button class="btn btn-primary" value="ok">Publicar enquete</button>
+      </div>
+    </form>
   </dialog>
 
   <dialog id="palette" class="dialog palette">

@@ -54,7 +54,7 @@ const SECURITY_HEADERS = {
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
   'Cross-Origin-Opener-Policy': 'same-origin',
-  'Permissions-Policy': 'display-capture=(self), fullscreen=(self), picture-in-picture=(self), camera=(), microphone=(), geolocation=()',
+  'Permissions-Policy': 'display-capture=(self), fullscreen=(self), picture-in-picture=(self), camera=(self), microphone=(self), geolocation=()',
 };
 
 // ---------------------------------------------------------------------------
@@ -124,7 +124,7 @@ async function serveFile(res, filePath, status = 200) {
   const ext = path.extname(filePath).toLowerCase();
   res.writeHead(status, {
     'Content-Type': MIME[ext] || 'application/octet-stream',
-    'Cache-Control': ext === '.html' ? 'no-cache' : 'public, max-age=3600',
+    'Cache-Control': ext === '.html' || filePath.endsWith('sw.js') ? 'no-cache' : 'public, max-age=300',
     ...SECURITY_HEADERS,
   });
   res.end(data);

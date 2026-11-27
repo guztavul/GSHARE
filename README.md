@@ -17,7 +17,33 @@ Compartilhamento de tela P2P, minimalista e interativo. Sem cadastro: crie uma s
 - **Convite instantâneo** — código curto (ex.: `K7M-2QX`), QR code, link copiado ao criar, WhatsApp e compartilhamento nativo.
 - **Prévia da sala** na tela inicial: veja se está ativa, ao vivo ou trancada antes de entrar. Salas recentes com um clique.
 - **Paleta de comandos** `Ctrl/⌘ + K` e atalhos de teclado.
-- O anfitrião decide quem pode transmitir; participantes pedem com um clique.
+- O anfitrião decide quem entra e quem pode transmitir; participantes pedem com um clique.
+
+## Recursos da sala
+
+**Entrada sempre aprovada.** A sala de espera vem ligada: o anfitrião aceita cada pessoa (com aviso sonoro), ou todos de uma vez com **Aceitar todos**. Quem cai e volta em até 20 s não precisa de nova aprovação.
+
+**Voz e câmera.** Microfone para todos (`M`, ou segure `Espaço` para falar), câmera em bolha arrastável (`V`) e anel em quem está falando. O anfitrião pode desligar microfone/câmera dos participantes.
+
+**Para quem assiste.**
+- **Zoom local**: roda do mouse, pinça no celular, duplo clique; arraste para mover; `0` volta. Não afeta os outros.
+- **Voltar 30s** (`←`): buffer local leve; revê o trecho perdido e volta ao vivo.
+- **Mão levantada** (`H`) com aviso para anfitrião/apresentador, que pode baixá-la.
+- **Enquetes** criadas pelo anfitrião ou apresentador, com resultado ao vivo e um voto por pessoa.
+
+**Para quem apresenta** (botão de ajustes na barra):
+- **Pausar** (`X`): congela a imagem para todos.
+- **Borrar áreas** (`B`): regiões escolhidas saem ilegíveis antes de sair do seu computador (Chrome/Edge).
+- **Holofote** (`O`): aproxima suavemente uma área na tela de todos.
+- **Mapa de atenção** (`G`): calor de onde os espectadores estão olhando com o mouse (anônimo; cada um pode desligar no escudo).
+
+**Anotações.** Caneta, seta, retângulo, nota adesiva e passos numerados (botão da caneta → ferramenta).
+
+**Momentos e resumo.** `N` marca um momento: cada pessoa salva a captura com anotações. No menu `⋯`, **Baixar resumo da sessão** gera um HTML com participantes, momentos (com imagens) e chat.
+
+**Arquivos P2P.** Clipe no chat envia um arquivo direto entre navegadores (até 512 MB), sem passar pelo servidor.
+
+**App e idiomas.** Instalável (PWA), tema claro/escuro e interface em português, inglês e espanhol.
 
 ## Segurança
 
@@ -80,6 +106,16 @@ As credenciais são temporárias (4 h) e entregues só a quem entrou numa sala, 
 | `F` | Tela cheia |
 | `I` | Convidar (código, link, QR) |
 | `K` | Segurança da sala |
+| `M` / segurar `Espaço` | Microfone / aperte para falar |
+| `V` | Câmera |
+| `H` | Levantar a mão |
+| `N` | Marcar momento |
+| `←` | Voltar 30s |
+| `0` `+` `-` | Zoom local |
+| `X` | Pausar transmissão |
+| `B` | Borrar área |
+| `O` | Holofote |
+| `G` | Mapa de atenção |
 | `L` | Copiar link |
 | `1`–`8` | Reações |
 | `Ctrl/⌘ + K` ou `?` | Paleta de comandos |
@@ -154,7 +190,14 @@ server.js          alternativa Node: HTTP estático + WebSocket (/ws)
 public/
   index.html       SPA (landing + sala)
   styles.css       UI
-  js/app.js        estado, sinalização, WebRTC, UI, atalhos
+  js/app.js        estado, sinalização, WebRTC da tela, UI, atalhos
+  js/features.js   recursos plugáveis (voz, zoom, privacidade, replay, enquetes…)
+  js/voice.js      malha P2P de voz/câmera/arquivos (perfect negotiation)
+  js/viewport.js   zoom/arraste locais e holofote
+  js/privacy.js    pausa e áreas borradas (Insertable Streams)
+  js/replay.js     buffer local "voltar 30s"
+  js/i18n.js       PT/EN/ES
+  sw.js            service worker (PWA, rede primeiro)
   js/overlay.js    ponteiros, pings e tinta (coordenadas normalizadas ao vídeo)
   js/field.js      fundo interativo da landing
   js/icons.js      ícones SVG
