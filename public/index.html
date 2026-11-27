@@ -33,9 +33,15 @@
           <kbd>↵</kbd>
         </button>
         <form id="join-form" class="join" autocomplete="off">
-          <input id="join-code" class="mono" placeholder="código da sala" maxlength="32" spellcheck="false" aria-label="Código da sala" />
+          <input id="join-code" class="mono" placeholder="ABC-123 ou link" maxlength="200" spellcheck="false" autocapitalize="characters" aria-label="Código ou link da sala" />
           <button class="btn btn-ghost" type="submit">Entrar</button>
         </form>
+      </div>
+      <p id="join-preview" class="join-preview mono small" aria-live="polite"></p>
+
+      <div id="recent" class="recent" hidden>
+        <span class="muted mono small">// recentes</span>
+        <div id="recent-list" class="recent-list"></div>
       </div>
 
       <ul class="features mono small">
@@ -52,7 +58,7 @@
     <header class="topbar room-top">
       <a href="/" class="brand" data-link><span class="brand-dot"></span>gshare</a>
 
-      <button id="room-code" class="pill mono" title="Copiar link da sala">
+      <button id="room-code" class="pill mono" title="Convidar (I)">
         <span class="live-dot" id="live-dot"></span>
         <span id="room-code-text">—</span>
         <svg class="i" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>
@@ -70,10 +76,12 @@
       <div id="reactions" class="reactions" aria-hidden="true"></div>
 
       <div id="empty" class="empty">
-        <div class="empty-ring"><span></span><span></span><span></span></div>
-        <h2 id="empty-title">Ninguém está transmitindo</h2>
-        <p id="empty-sub" class="muted">Compartilhe sua tela ou aguarde alguém começar.</p>
-        <button id="empty-share" class="btn btn-primary">Compartilhar minha tela</button>
+        <div id="invite-card" class="invite"></div>
+        <div id="connecting" class="connecting" hidden>
+          <div class="empty-ring"><span></span><span></span><span></span></div>
+          <h2 id="connecting-title">Conectando…</h2>
+          <p class="muted">Isso costuma levar um segundo.</p>
+        </div>
       </div>
 
       <button id="unmute" class="pill unmute" hidden>🔊 Ativar som</button>
@@ -105,8 +113,13 @@
   <!-- ======================= MODAIS ======================= -->
   <dialog id="join-dialog" class="dialog">
     <form method="dialog" id="name-form">
-      <p class="eyebrow mono">// entrando em <span id="join-room-name"></span></p>
-      <h3>Como você quer aparecer?</h3>
+      <p class="eyebrow mono" id="join-eyebrow">// entrando em <span id="join-room-name"></span></p>
+      <h3 id="join-title">Como você quer aparecer?</h3>
+      <div id="join-created" class="join-created" hidden>
+        <div id="join-tiles"></div>
+        <p class="muted small">Ao entrar, o link de convite é copiado automaticamente.</p>
+      </div>
+      <p id="join-status" class="join-preview mono small"></p>
       <div class="name-row">
         <button type="button" id="color-swatch" class="swatch" title="Trocar cor"></button>
         <input id="name-input" maxlength="24" placeholder="Seu nome" required />
@@ -116,6 +129,11 @@
         <button class="btn btn-primary" value="ok">Entrar na sala</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="invite-dialog" class="dialog invite-dialog">
+    <button class="icon-btn dialog-x" id="invite-close" title="Fechar"><svg class="i" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    <div id="invite-dialog-body" class="invite"></div>
   </dialog>
 
   <dialog id="palette" class="dialog palette">

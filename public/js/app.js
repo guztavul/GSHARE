@@ -2,6 +2,7 @@
 import { icons } from './icons.js';
 import { startField } from './field.js';
 import { createOverlay } from './overlay.js';
+import { qrSvg } from './qr.js';
 
 const $ = (s, el = document) => el.querySelector(s);
 const $$ = (s, el = document) => [...el.querySelectorAll(s)];
@@ -38,6 +39,7 @@ const state = {
   ws: null,
   wsRetry: 0,
   leaving: false,
+  creating: false,
   panelOpen: false,
   panelTab: 'chat',
   unread: 0,
@@ -64,15 +66,93 @@ const initials = (n) => n.split(/\s+/).map((w) => w[0]).join('').slice(0, 2).toU
 const isTyping = () => ['INPUT', 'TEXTAREA'].includes(document.activeElement?.tagName) || document.activeElement?.isContentEditable;
 const fmtTime = (ms) => { const s = Math.floor(ms / 1000); return `${String(Math.floor(s / 60)).padStart(2, '0')}:${String(s % 60).padStart(2, '0')}`; };
 
+// Códigos curtos e fáceis de ditar: 6 caracteres sem ambíguos (0/O, 1/I/L), ex.: K7M-2QX.
 function randomCode() {
-  const L = 'abcdefghjkmnpqrstuvwxyz';
-  const part = (n) => Array.from({ length: n }, () => L[Math.floor(Math.random() * L.length)]).join('');
-  return `${part(3)}-${part(4)}-${part(3)}`;
+  const A = 'abcdefghjkmnpqrstuvwxyz23456789';
+  const buf = crypto.getRandomValues(new Uint8Array(6));
+  const s = [...buf].map((b) => A[b % A.length]).join('');
+  return s.slice(0, 3) + '-' + s.slice(3);
 }
 function normalizeCode(v) {
   v = String(v).trim();
-  try { const u = new URL(v); const m = u.pathname.match(/^\/r\/([^/]+)/); if (m) v = m[1]; } catch { /* não é URL */ }
-  return v.toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9-]/g, '').slice(0, 32);
+  try { const u = new URL(v); const m = u.pathname.match(/^\/r\/([^/]+)/); if (m) v = decodeURIComponent(m[1]); } catch { /* não é URL */ }
+  v = v.toLowerCase().replace(/\s+/g, '-').replace(/[^a-z0-9-]/g, '').slice(0, 32);
+  if (/^[a-z0-9]{6}$/.test(v)) v = v.slice(0, 3) + '-' + v.slice(3);
+  return v;
+}
+const fmtCode = (c) => String(c || '').toUpperCase();
+const roomUrl = (c = state.room) => location.origin + '/r/' + c;
+
+function tilesHTML(code, small = false) {
+  const chars = fmtCode(code).split('');
+  const long = chars.length > 9;
+  const inner = long
+    ? '<span style="--i:0">' + esc(fmtCode(code)) + '</span>'
+    : chars.map((ch, i) => '<span class="' + (ch === '-' ? 'dash' : '') + '" style="--i:' + i + '">' + esc(ch) + '</span>').join('');
+  return '<button type="button" class="tiles ' + (small ? 'small ' : '') + (long ? 'long' : '') + '" data-copy="code" title="Copiar código">' + inner + '</button>';
+}
+
+async function copyText(text, msg, btn) {
+  try { await navigator.clipboard.writeText(text); }
+  catch {
+    // Fallback (HTTP sem contexto seguro / permissão negada).
+    const ta = Object.assign(document.createElement('textarea'), { value: text });
+    ta.style.cssText = 'position:fixed;opacity:0';
+    document.body.append(ta);
+    ta.select();
+    const ok = document.execCommand('copy');
+    ta.remove();
+    if (!ok) { toast(text, 'var(--muted)', 6000); return; }
+  }
+  toast(msg, state.me.color || 'var(--accent)');
+  if (btn) { btn.classList.add('copied'); setTimeout(() => btn.classList.remove('copied'), 900); }
+}
+
+// ---------------------------------------------------------------------------
+// Salas recentes + prévia da sala
+// ---------------------------------------------------------------------------
+function getRecent() {
+  try { return JSON.parse(localStorage.getItem('gshare:recent') || '[]'); } catch { return []; }
+}
+function saveRecent(code) {
+  const list = [{ code, ts: Date.now() }, ...getRecent().filter((r) => r.code !== code)].slice(0, 5);
+  localStorage.setItem('gshare:recent', JSON.stringify(list));
+}
+function ago(ts) {
+  const m = Math.round((Date.now() - ts) / 60000);
+  if (m < 1) return 'agora';
+  if (m < 60) return m + ' min';
+  const hr = Math.round(m / 60);
+  return hr < 24 ? hr + ' h' : Math.round(hr / 24) + ' d';
+}
+function renderRecent() {
+  const list = getRecent();
+  $('#recent').hidden = !list.length;
+  $('#recent-list').innerHTML = list.slice(0, 4).map((r) =>
+    '<a class="recent-chip" href="/r/' + esc(r.code) + '" data-link>' + esc(fmtCode(r.code)) + '<small>' + ago(r.ts) + '</small></a>').join('');
+}
+
+async function roomInfo(code) {
+  try {
+    const r = await fetch('/api/room?code=' + encodeURIComponent(code), { cache: 'no-store' });
+    return r.ok ? await r.json() : null;
+  } catch { return null; }
+}
+function describeRoom(info, target) {
+  target.classList.remove('active', 'live');
+  if (!info) { target.innerHTML = ''; return; }
+  if (!info.active) {
+    target.innerHTML = '<span class="pdot"></span>Sala vazia — ao entrar, você a cria';
+    return;
+  }
+  const n = info.peers === 1 ? '1 pessoa' : info.peers + ' pessoas';
+  target.classList.add('active');
+  if (info.presenter) {
+    target.classList.add('live');
+    target.innerHTML = '<span class="pdot"></span>Ao vivo · ' + esc(info.presenter) + ' transmitindo · ' + n;
+  } else {
+    target.innerHTML = '<span class="pdot"></span>Sala ativa · ' + n + ' aqui';
+  }
 }
 
 function toast(text, color = 'var(--accent)', ms = 2600) {
@@ -124,9 +204,28 @@ function showLanding() {
   el.landing.hidden = false;
   document.title = 'GSHARE — compartilhe sua tela em um clique';
   if (!stopField) stopField = startField($('#field'));
+  renderRecent();
 }
 
-$('#create-room').addEventListener('click', () => navigate(`/r/${randomCode()}`));
+$('#create-room').addEventListener('click', () => {
+  state.creating = true;
+  navigate('/r/' + randomCode());
+});
+
+let previewTimer = 0;
+$('#join-code').addEventListener('input', (e) => {
+  const input = e.target;
+  // Colou um link? Troca pelo código.
+  if (/^https?:\/\//i.test(input.value)) input.value = fmtCode(normalizeCode(input.value));
+  clearTimeout(previewTimer);
+  const code = normalizeCode(input.value);
+  const out = $('#join-preview');
+  if (!ROOM_RE.test(code)) { describeRoom(null, out); return; }
+  previewTimer = setTimeout(async () => {
+    const info = await roomInfo(code);
+    if (normalizeCode(input.value) === code) describeRoom(info, out);
+  }, 280);
+});
 $('#join-form').addEventListener('submit', (e) => {
   e.preventDefault();
   const code = normalizeCode($('#join-code').value);
@@ -157,8 +256,15 @@ function showRoom(code) {
   el.room.hidden = false;
   state.room = code;
   state.leaving = false;
-  $('#room-code-text').textContent = code;
-  $('#join-room-name').textContent = code;
+  $('#room-code-text').textContent = fmtCode(code);
+  const creating = state.creating;
+  $('#join-created').hidden = !creating;
+  $('#join-eyebrow').innerHTML = creating ? '// nova sala criada' : '// entrando em <span id="join-room-name">' + esc(fmtCode(code)) + '</span>';
+  $('#join-title').textContent = creating ? 'Sua sala está pronta' : 'Como você quer aparecer?';
+  $('#join-tiles').innerHTML = creating ? tilesHTML(code, true) : '';
+  $('#join-status').innerHTML = '';
+  $('#join-status').className = 'join-preview mono small';
+  if (!creating) roomInfo(code).then((info) => { if (state.room === code) describeRoom(info, $('#join-status')); });
   document.title = `${code} · GSHARE`;
   if (!overlay) {
     overlay = createOverlay({
@@ -187,6 +293,8 @@ $('#name-form').addEventListener('submit', () => {
   state.me.name = $('#name-input').value.trim().slice(0, 24) || state.me.name;
   localStorage.setItem('gshare:me', JSON.stringify({ name: state.me.name, color: state.me.color }));
   overlay.setColor(state.me.color);
+  if (state.creating) copyText(roomUrl(), 'Link de convite copiado — é só colar');
+  state.creating = false;
   connect();
 });
 
@@ -228,7 +336,7 @@ function handle(m) {
       if (!m.chat.length) chatEmpty();
       state.unread = 0;
       if (wasPresenting) wsSend({ t: 'present' });
-      if (!state.peers.size) toast('Sala criada — copie o link e convide alguém', state.me.color, 3500);
+      saveRecent(state.room);
       renderAll();
       break;
     }
@@ -600,13 +708,13 @@ function clearInk() {
 async function copyLink() {
   const url = `${location.origin}/r/${state.room}`;
   if (navigator.share && matchMedia('(pointer: coarse)').matches) {
-    navigator.share({ title: 'GSHARE', text: 'Entre na minha sala', url }).catch(() => {});
+    navigator.share({ title: 'GSHARE', text: 'Entre na minha sala no GSHARE — código ' + fmtCode(state.room), url }).catch(() => {});
     return;
   }
   try { await navigator.clipboard.writeText(url); toast('Link copiado', state.me.color); }
   catch { prompt('Copie o link:', url); }
 }
-$('#room-code').addEventListener('click', copyLink);
+$('#room-code').addEventListener('click', () => openInvite());
 
 function leaveRoom() {
   state.leaving = true;
@@ -623,6 +731,7 @@ function leaveRoom() {
   overlay?.setTool('none');
   setPanel(false);
   closePopover();
+  if ($('#invite-dialog').open) $('#invite-dialog').close();
 }
 
 // ---------------------------------------------------------------------------
@@ -751,20 +860,83 @@ function renderStage() {
   const hasVideo = el.video.classList.contains('on');
   el.empty.hidden = presenting || hasVideo;
   const p = state.presenter && state.peers.get(state.presenter);
-  if (p) {
-    $('#empty-title').textContent = `Conectando à tela de ${p.name}…`;
-    $('#empty-sub').textContent = 'Isso costuma levar um segundo.';
-    $('#empty-share').hidden = true;
-  } else {
-    $('#empty-title').textContent = 'Ninguém está transmitindo';
-    $('#empty-sub').textContent = CAN_SHARE
-      ? 'Compartilhe sua tela ou aguarde alguém começar.'
-      : 'Seu dispositivo não compartilha tela, mas você pode assistir e interagir.';
-    $('#empty-share').hidden = !CAN_SHARE;
-  }
-  document.title = `${live ? '● ' : ''}${state.room || ''} · GSHARE`;
+  $('#connecting').hidden = !p;
+  $('#invite-card').hidden = !!p;
+  if (p) $('#connecting-title').textContent = 'Conectando à tela de ' + p.name + '…';
+  else if (!el.empty.hidden && state.room) renderInvite($('#invite-card'), true);
+  document.title = (live ? '● ' : '') + fmtCode(state.room || '') + ' · GSHARE';
 }
-$('#empty-share').addEventListener('click', startShare);
+
+// ---------------------------------------------------------------------------
+// Convite: código em blocos, link, QR, envio
+// ---------------------------------------------------------------------------
+const qrCache = new Map();
+function qrFor(url) {
+  if (!qrCache.has(url)) { try { qrCache.set(url, qrSvg(url)); } catch { qrCache.set(url, ''); } }
+  return qrCache.get(url);
+}
+
+function renderInvite(target, inStage) {
+  const url = roomUrl();
+  const others = state.peers.size;
+  const key = [state.room, others, inStage, !!state.me.id].join('|');
+  if (target._key === key) return;
+  target._key = key;
+  const eyebrow = !state.me.id ? '// conectando…'
+    : others === 0 ? '// você é o primeiro aqui'
+    : '// ' + (others + 1) + ' pessoas na sala';
+  const title = inStage
+    ? (others === 0 ? 'Sala pronta.<br/>Convide alguém.' : 'Ninguém transmitindo ainda.')
+    : 'Convide para a sala';
+  const sub = inStage && others > 0
+    ? 'Compartilhe sua tela — ou chame mais gente com o código.'
+    : 'Quem tiver o código ou o link entra direto, sem cadastro.';
+  const wa = 'https://wa.me/?text=' + encodeURIComponent('Entra na minha sala no GSHARE: ' + url + ' (código ' + fmtCode(state.room) + ')');
+  const qr = qrFor(url);
+  target.innerHTML =
+    '<div class="invite-main">' +
+      '<p class="eyebrow mono">' + eyebrow + '</p>' +
+      '<h2>' + title + '</h2>' +
+      '<p class="muted">' + sub + '</p>' +
+      tilesHTML(state.room) +
+      '<div class="link-box"><span class="mono">' + esc(url.replace(/^https?:\/\//, '')) + '</span>' +
+        '<button type="button" class="btn btn-ghost" data-copy="link">' + icons.copy + ' Copiar link</button></div>' +
+      '<div class="invite-actions">' +
+        (inStage && CAN_SHARE ? '<button type="button" class="btn btn-primary" data-inv="share">' + icons.screen + ' Compartilhar minha tela</button>' : '') +
+        (navigator.share ? '<button type="button" class="btn btn-ghost" data-inv="native">' + icons.send + ' Enviar…</button>' : '') +
+        '<a class="btn btn-ghost" href="' + wa + '" target="_blank" rel="noopener noreferrer">WhatsApp</a>' +
+      '</div>' +
+    '</div>' +
+    (qr ? '<div class="invite-qr"><div class="qr">' + qr + '</div><small>aponte a câmera do celular</small></div>' : '');
+}
+
+function openInvite() {
+  if (!state.room) return;
+  const body = $('#invite-dialog-body');
+  body._key = null;
+  renderInvite(body, false);
+  closePopover();
+  $('#invite-dialog').showModal();
+}
+$('#invite-close').addEventListener('click', () => $('#invite-dialog').close());
+$('#invite-dialog').addEventListener('click', (e) => { if (e.target.id === 'invite-dialog') $('#invite-dialog').close(); });
+
+document.addEventListener('click', (e) => {
+  const c = e.target.closest('[data-copy]');
+  if (c) {
+    const code = state.room;
+    if (c.dataset.copy === 'code') copyText(fmtCode(code), 'Código ' + fmtCode(code) + ' copiado', c);
+    else copyText(roomUrl(code), 'Link copiado', c);
+    return;
+  }
+  const inv = e.target.closest('[data-inv]');
+  if (!inv) return;
+  if (inv.dataset.inv === 'share') startShare();
+  if (inv.dataset.inv === 'native') {
+    navigator.share({ title: 'GSHARE', text: 'Entre na minha sala no GSHARE — código ' + fmtCode(state.room), url: roomUrl() }).catch(() => {});
+  }
+});
+
 
 function renderPeople() {
   const all = everyone();
@@ -818,6 +990,7 @@ function renderDock() {
     dockBtn({ id: 'pen', icon: icons.pen, tip: 'Tinta', key: 'D', active: tool === 'pen' }),
     dockBtn({ id: 'react', icon: icons.smile, tip: 'Reagir', key: '1–8' }),
     '<span class="sep"></span>',
+    dockBtn({ id: 'invite', icon: icons.userPlus, tip: 'Convidar', key: 'I' }),
     dockBtn({ id: 'chat', icon: icons.chat, tip: 'Chat', key: 'C', active: state.panelOpen, dot: state.unread > 0 }),
     dockBtn({ id: 'record', icon: icons.record, tip: state.recorder ? 'Parar gravação' : 'Gravar', key: 'R', active: !!state.recorder, disabled: !hasVideo && !state.recorder, cls: 'opt-hide' }),
     dockBtn({ id: 'snap', icon: icons.camera, tip: 'Capturar imagem', key: 'T', disabled: !hasVideo, cls: 'opt-hide' }),
@@ -839,6 +1012,7 @@ const ACTIONS = {
   },
   react: (btn) => openPopover(btn, reactMenu()),
   chat: () => setPanel(!state.panelOpen, 'chat'),
+  invite: () => openInvite(),
   record: toggleRecording,
   snap: snapshot,
   pip: togglePip,
@@ -916,6 +1090,7 @@ const COMMANDS = [
   { label: () => `Tinta permanente: ${overlay.getKeep() ? 'desligar' : 'ligar'}`, icon: icons.pen, run: () => overlay.setKeep(!overlay.getKeep()) },
   { label: () => 'Abrir chat', icon: icons.chat, key: 'C', run: () => setPanel(true, 'chat') },
   { label: () => 'Ver participantes', icon: icons.user, run: () => setPanel(true, 'people') },
+  { label: () => 'Convidar pessoas (código, link, QR)', icon: icons.userPlus, key: 'I', run: () => openInvite() },
   { label: () => 'Copiar link da sala', icon: icons.link, key: 'L', run: copyLink },
   { label: () => (state.recorder ? 'Parar gravação' : 'Gravar (com anotações)'), icon: icons.record, key: 'R', run: toggleRecording },
   { label: () => 'Capturar imagem', icon: icons.camera, key: 'T', run: snapshot },
@@ -967,7 +1142,7 @@ function renameMe() {
 }
 
 window.addEventListener('keydown', (e) => {
-  if (el.room.hidden || $('#join-dialog').open) return;
+  if (el.room.hidden || $('#join-dialog').open || $('#invite-dialog').open) return;
   if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 'k') { e.preventDefault(); $('#palette').open ? $('#palette').close() : openPalette(); return; }
   if ($('#palette').open) return;
   if (e.key === 'Escape') {
@@ -981,7 +1156,7 @@ window.addEventListener('keydown', (e) => {
   const k = e.key.toLowerCase();
   const map = {
     s: ACTIONS.share, p: () => setTool('pointer'), d: () => setTool('pen'), e: clearInk,
-    c: ACTIONS.chat, f: toggleFullscreen, r: toggleRecording, t: snapshot, l: copyLink, '?': openPalette,
+    c: ACTIONS.chat, i: () => openInvite(), f: toggleFullscreen, r: toggleRecording, t: snapshot, l: copyLink, '?': openPalette,
   };
   if (map[k]) { e.preventDefault(); map[k](); return; }
   const n = Number(e.key);

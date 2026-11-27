@@ -36,6 +36,15 @@ export default {
 
     if (url.pathname === '/health') return new Response('ok');
 
+    // Prévia da sala (para a tela inicial): existe? quantas pessoas? quem transmite?
+    if (url.pathname === '/api/room') {
+      const code = (url.searchParams.get('code') || '').toLowerCase();
+      if (!ROOM_RE.test(code)) return Response.json({ code, active: false, peers: 0, presenter: null });
+      const stub = env.ROOMS.get(env.ROOMS.idFromName(code));
+      const info = await stub.fetch(new Request(`https://room/info?room=${code}`)).then((r) => r.json());
+      return Response.json({ code, ...info }, { headers: { 'Cache-Control': 'no-store' } });
+    }
+
     if (url.pathname === '/ws') {
       if (request.headers.get('Upgrade') !== 'websocket') {
         return new Response('Expected WebSocket', { status: 426 });
@@ -63,7 +72,14 @@ export class Room extends DurableObject {
   }
 
   async fetch(request) {
-    const room = new URL(request.url).searchParams.get('room').toLowerCase();
+    const url = new URL(request.url);
+    if (url.pathname === '/info') {
+      const peers = this.peers();
+      const presenterId = (await this.ctx.storage.get('presenter')) || null;
+      const presenter = peers.find((p) => p.a.id === presenterId)?.a.name ?? null;
+      return Response.json({ active: peers.length > 0, peers: peers.length, presenter });
+    }
+    const room = url.searchParams.get('room').toLowerCase();
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment({ room });

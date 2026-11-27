@@ -72,6 +72,16 @@ const server = http.createServer(async (req, res) => {
       return;
     }
 
+    // Prévia da sala (para a tela inicial): existe? quantas pessoas? quem transmite?
+    if (pathname === '/api/room') {
+      const code = clean(url.searchParams.get('code'), 32).toLowerCase();
+      const room = ROOM_RE.test(code) ? rooms.get(code) : null;
+      const presenter = room?.presenter ? room.peers.get(room.presenter)?.name ?? null : null;
+      res.writeHead(200, { 'Content-Type': MIME['.json'], 'Cache-Control': 'no-store', ...SECURITY_HEADERS });
+      res.end(JSON.stringify({ code, active: !!room?.peers.size, peers: room?.peers.size || 0, presenter }));
+      return;
+    }
+
     if (pathname === '/health') {
       res.writeHead(200, { 'Content-Type': 'text/plain' });
       res.end(`ok rooms=${rooms.size}`);

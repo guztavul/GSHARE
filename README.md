@@ -14,6 +14,8 @@ Compartilhamento de tela P2P, minimalista e interativo. Sem cadastro: crie uma s
 - **Trocar fonte** sem derrubar a transmissão.
 - **Gravação local** (WebM) e **captura de imagem** (PNG) — incluindo as anotações.
 - **Picture-in-picture**, tela cheia, estatísticas ao vivo (resolução, fps, bitrate, latência).
+- **Convite instantâneo** — código curto (ex.: `K7M-2QX`), QR code, link copiado ao criar, WhatsApp e compartilhamento nativo.
+- **Prévia da sala** na tela inicial: veja se está ativa e quem transmite antes de entrar. Salas recentes com um clique.
 - **Paleta de comandos** `Ctrl/⌘ + K` e atalhos de teclado.
 - Qualquer participante pode assumir a transmissão.
 
@@ -29,6 +31,7 @@ Compartilhamento de tela P2P, minimalista e interativo. Sem cadastro: crie uma s
 | `R` | Gravar |
 | `T` | Capturar imagem |
 | `F` | Tela cheia |
+| `I` | Convidar (código, link, QR) |
 | `L` | Copiar link |
 | `1`–`8` | Reações |
 | `Ctrl/⌘ + K` ou `?` | Paleta de comandos |
