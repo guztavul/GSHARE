@@ -195,14 +195,18 @@ $('#name-form').addEventListener('submit', () => {
 // ---------------------------------------------------------------------------
 function connect() {
   const proto = location.protocol === 'https:' ? 'wss' : 'ws';
-  const ws = new WebSocket(`${proto}://${location.host}/ws`);
+  const ws = new WebSocket(`${proto}://${location.host}/ws?room=${encodeURIComponent(state.room)}`);
   state.ws = ws;
+  let keepalive = 0;
   ws.onopen = () => {
     state.wsRetry = 0;
     ws.send(JSON.stringify({ t: 'join', room: state.room, name: state.me.name, color: state.me.color }));
+    // Mantém proxies/CDN sem derrubar a conexão ociosa.
+    keepalive = setInterval(() => { if (ws.readyState === 1) ws.send('ping'); }, 25_000);
   };
   ws.onmessage = (e) => { let m; try { m = JSON.parse(e.data); } catch { return; } handle(m); };
   ws.onclose = () => {
+    clearInterval(keepalive);
     if (state.leaving || state.ws !== ws) return;
     closeAllPcs();
     const delay = Math.min(8000, 500 * 2 ** state.wsRetry++);

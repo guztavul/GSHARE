@@ -58,7 +58,30 @@ Modo desenvolvimento (reinicia ao salvar): `npm run dev`.
 
 Em redes corporativas ou NAT simétrico, a conexão P2P pode falhar sem um servidor **TURN** (ex.: [coturn](https://github.com/coturn/coturn) ou um serviço gerenciado). Configure-o em `ICE_SERVERS`.
 
-## Deploy
+## Deploy no Cloudflare (Workers + Durable Objects)
+
+O projeto roda nativamente no Cloudflare: `worker.js` serve `public/` (Workers Static Assets) e cada sala é um Durable Object (`Room`) com WebSocket em hibernação. Funciona no plano gratuito (Durable Objects com SQLite).
+
+**Opção A — pelo painel (Git):**
+1. Cloudflare Dashboard → **Workers & Pages** → **Create** → **Import a repository**.
+2. Escolha `GSHARE`. Build command: vazio (ou `npm install`). Deploy command: `npx wrangler deploy`.
+3. Deploy. Cada push na `main` publica de novo.
+
+**Opção B — pela linha de comando:**
+
+```bash
+npm install
+npx wrangler login
+npm run cf:deploy
+```
+
+Teste local idêntico à produção: `npm run cf:dev` (http://localhost:8787).
+
+TURN/ICE em produção: `npx wrangler secret put ICE_SERVERS` e cole o JSON.
+
+> Não use **Cloudflare Pages** (só estático): o WebSocket de sinalização precisa do Worker.
+
+## Deploy em host Node
 
 Qualquer host Node com suporte a WebSocket e HTTPS (Render, Railway, Fly.io, VPS).
 
@@ -70,7 +93,9 @@ docker run -p 3000:3000 gshare
 ## Arquitetura
 
 ```
-server.js          HTTP estático + WebSocket (/ws) para sinalização, chat e eventos efêmeros
+worker.js          Cloudflare Worker + Durable Object Room (sinalização por sala)
+wrangler.toml      configuração do Cloudflare
+server.js          alternativa Node: HTTP estático + WebSocket (/ws)
 public/
   index.html       SPA (landing + sala)
   styles.css       UI
