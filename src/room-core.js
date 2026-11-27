@@ -16,6 +16,8 @@
 export const ROOM_RE = /^[a-z0-9][a-z0-9-]{2,31}$/;
 export const MAX_MSG_BYTES = 64 * 1024;
 const CHAT_HISTORY = 60;
+const BOARD_MAX_POINTS = 6000; // limite do quadro branco persistido (tamanho do estado)
+const BOARD_MAX_ITEMS = 800;
 const RECONNECT_GRACE_MS = 5 * 60 * 1000; // estado da sala sobrevive a quedas gerais (deploy)
 export const AWAY_GRACE_MS = 20 * 1000;    // quem cai tem 20s para voltar sem "sair" da sala
 
@@ -28,6 +30,7 @@ export const DEFAULT_SETTINGS = Object.freeze({
   chat: true,
   voice: true,      // participantes podem usar microfone/câmera
   accent: 'lime',   // cor de destaque da sala
+  watermark: false, // nome de cada espectador sobre a tela (contra vazamento)
 });
 export const ACCENTS = ['lime', 'cyan', 'pink', 'orange'];
 
@@ -62,6 +65,7 @@ function freshState() {
     sessions: {}, // id -> { token, name, color, host, canPresent, joinedAt } (retomada após queda)
     away: {},     // id -> timestamp da queda
     paused: false, spot: null, hands: [], poll: null,
+    boardOn: false, board: [], // quadro branco: [{k:'d', id, color, pts}] | [{k:'s', ...forma}]
   };
 }
 function upgrade(st) {
@@ -74,6 +78,8 @@ function upgrade(st) {
   if (st.poll === undefined) st.poll = null;
   if (st.spot === undefined) st.spot = null;
   st.paused = !!st.paused;
+  st.board ||= [];
+  st.boardOn = !!st.boardOn;
   return st;
 }
 
@@ -140,6 +146,23 @@ export class RoomCore {
   }
   sendHands(st) { this.sendAll({ t: 'hands', list: st.hands }); }
 
+  /** Quadro branco: guarda traços/formas para quem entrar depois (com limite). */
+  boardAdd(st, item) {
+    const b = st.board;
+    if (item.k === 'd') {
+      let cur = b.find((x) => x.k === 'd' && x.id === item.id);
+      if (!cur) { cur = { k: 'd', id: item.id, color: item.color, pts: [] }; b.push(cur); }
+      for (const p of item.pts) cur.pts.push([Math.round(p[0] * 1000) / 1000, Math.round(p[1] * 1000) / 1000]);
+    } else {
+      b.push(item);
+    }
+    let total = b.reduce((n, x) => n + (x.pts ? x.pts.length : 2), 0);
+    while ((total > BOARD_MAX_POINTS || b.length > BOARD_MAX_ITEMS) && b.length > 1) {
+      const old = b.shift();
+      total -= old.pts ? old.pts.length : 2;
+    }
+  }
+
   async setPresenter(st, id) {
     if (st.presenter === id) return;
     st.presenter = id;
@@ -147,6 +170,7 @@ export class RoomCore {
     st.spot = null;
     await this.commit();
     this.sendAll({ t: 'presenter', id });
+    if (!id && st.boardOn) this.sendAll({ t: 'board', on: true, items: st.board });
   }
 
   async onMessage(peer, raw) {
@@ -310,6 +334,14 @@ export class RoomCore {
         this.sendAll({ t: 'moment', from: d.id, name: d.name, color: d.color, ts: Date.now(), label: clean(msg.label, 80) });
         return;
       }
+      case 'board': {
+        if (!host && !this.canPresent(d, st)) return;
+        if (take(peer.rl, 'board', 4, 0.5) < 0) return;
+        st.boardOn = !!msg.on;
+        await this.commit();
+        this.sendAll({ t: 'board', on: st.boardOn, by: d.id, items: st.boardOn ? st.board : undefined });
+        return;
+      }
       case 'admit-all': {
         if (!host) return;
         for (const p of this.pending()) { this.sendHosts({ t: 'knock-done', id: p.data.id }); await this.admit(p, st); }
@@ -358,7 +390,7 @@ export class RoomCore {
       case 'settings': {
         if (!host || typeof msg.settings !== 'object' || !msg.settings) return;
         const s = msg.settings, cur = st.settings;
-        for (const k of ['lobby', 'locked', 'ink', 'reactions', 'chat', 'voice']) if (typeof s[k] === 'boolean') cur[k] = s[k];
+        for (const k of ['lobby', 'locked', 'ink', 'reactions', 'chat', 'voice', 'watermark']) if (typeof s[k] === 'boolean') cur[k] = s[k];
         if (s.present === 'host' || s.present === 'all') cur.present = s.present;
         if (ACCENTS.includes(s.accent)) cur.accent = s.accent;
         await this.commit();
@@ -410,11 +442,13 @@ export class RoomCore {
       case 'draw': {
         if (!st.settings.ink && !host) return;
         if (typeof msg.id !== 'string' || !Array.isArray(msg.pts)) return;
-        this.sendAll({
-          t: 'draw', from: d.id, id: clean(msg.id, 40), keep: !!msg.keep,
+        const out = {
+          t: 'draw', from: d.id, id: clean(msg.id, 40), keep: !!msg.keep || st.boardOn,
           color: isColor(msg.color) ? msg.color : d.color,
-          pts: msg.pts.slice(0, 500).filter((p) => Array.isArray(p) && Number.isFinite(p[0]) && Number.isFinite(p[1])).map((p) => [p[0], p[1]]),
-        }, d.id);
+          pts: msg.pts.slice(0, 500).map(pt).filter(Boolean),
+        };
+        this.sendAll(out, d.id);
+        if (st.boardOn && !st.presenter) { this.boardAdd(st, { k: 'd', id: out.id, color: out.color, pts: out.pts }); await this.commit(); }
         return;
       }
       case 'shape': {
@@ -424,17 +458,23 @@ export class RoomCore {
         if (!kinds.includes(msg.kind)) return;
         const a = pt(msg.a), b = pt(msg.b);
         if (!a) return;
-        this.sendAll({
+        const shape = {
           t: 'shape', from: d.id, id: clean(msg.id, 40), kind: msg.kind, a, b,
           text: clean(msg.text, 140), n: Number.isInteger(msg.n) ? Math.min(999, Math.max(0, msg.n)) : undefined,
           color: isColor(msg.color) ? msg.color : d.color,
-        }, d.id);
+        };
+        this.sendAll(shape, d.id);
+        if (st.boardOn && !st.presenter) {
+          this.boardAdd(st, { k: 's', id: shape.id, kind: shape.kind, a, b, text: shape.text, n: shape.n, color: shape.color });
+          await this.commit();
+        }
         return;
       }
       case 'clear': {
         if (!st.settings.ink && !host) return;
         if (take(peer.rl, 'clear', 3, 0.2) < 0) return;
         this.sendAll({ t: 'clear', from: d.id }, d.id);
+        if (st.boardOn && st.board.length) { st.board = []; await this.commit(); }
         return;
       }
       case 'react': {
@@ -575,6 +615,8 @@ export class RoomCore {
       spot: st.spot,
       hands: st.hands,
       poll: this.pollPublic(st),
+      boardOn: st.boardOn,
+      board: st.board,
       myVote: st.poll ? st.poll.votes[d.id] : undefined,
       iceServers: await this.io.ice(),
     });

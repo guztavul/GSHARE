@@ -10,11 +10,11 @@ const TRAIL = 14;
 const SEND_MS = 50;        // ponteiro: 20 msg/s no máximo
 const SEND_MIN_DELTA = 0.0015; // ignora tremidas menores que ~0,15% da tela
 
-const DRAG_TOOLS = ['arrow', 'rect', 'blur', 'spot'];
+const DRAG_TOOLS = ['arrow', 'rect', 'blur', 'spot', 'ocr'];
 const CLICK_TOOLS = ['text', 'step'];
-const PRIVATE_TOOLS = ['blur', 'spot']; // não enviam ponteiro
+const PRIVATE_TOOLS = ['blur', 'spot', 'ocr']; // não enviam ponteiro
 
-export function createOverlay({ canvas, video, stage, send, self, onShape }) {
+export function createOverlay({ canvas, video, stage, send, self, onShape, board }) {
   const ctx = canvas.getContext('2d');
   let tool = 'none';
   let color = self().color;
@@ -43,7 +43,14 @@ export function createOverlay({ canvas, video, stage, send, self, onShape }) {
   // Retângulo real do conteúdo do vídeo (object-fit: contain).
   function contentRect(w = canvas.clientWidth, h = canvas.clientHeight) {
     const vw = video.videoWidth, vh = video.videoHeight;
-    if (!video.classList.contains('on') || !vw || !vh) return { x: 0, y: 0, w, h };
+    if (!video.classList.contains('on') || !vw || !vh) {
+      // Quadro branco: página 16:9 fixa, para todos verem as mesmas proporções.
+      if (board?.()) {
+        const s = Math.min(w / 16, h / 9) * 0.96;
+        return { x: (w - 16 * s) / 2, y: (h - 9 * s) / 2, w: 16 * s, h: 9 * s };
+      }
+      return { x: 0, y: 0, w, h };
+    }
     const s = Math.min(w / vw, h / vh);
     const cw = vw * s, ch = vh * s;
     return { x: (w - cw) / 2, y: (h - ch) / 2, w: cw, h: ch };
@@ -206,6 +213,7 @@ export function createOverlay({ canvas, video, stage, send, self, onShape }) {
         const x0 = Math.min(drag.a[0], drag.b[0]), y0 = Math.min(drag.a[1], drag.b[1]);
         const w = Math.abs(drag.a[0] - drag.b[0]), hh = Math.abs(drag.a[1] - drag.b[1]);
         if (drag.kind === 'blur') drawZone(target, X(x0), Y(y0), w * r.w * scale, hh * r.h * scale, scale, '#ff4d4d', 'borrar');
+        else if (drag.kind === 'ocr') drawZone(target, X(x0), Y(y0), w * r.w * scale, hh * r.h * scale, scale, '#3dd6ff', 'copiar texto');
         else if (drag.kind === 'spot') drawZone(target, X(x0), Y(y0), w * r.w * scale, hh * r.h * scale, scale, '#c8ff3d', 'holofote');
         else drawShape(target, { kind: drag.kind, a: drag.a, b: drag.b, color }, X, Y, scale, r);
       }

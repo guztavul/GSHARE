@@ -1,10 +1,10 @@
 // Service worker do GSHARE: abre o app instantaneamente e funciona como app instalado.
 // Sempre rede primeiro; o cache só serve quando está offline.
 // Nunca intercepta WebSocket, API ou configuração.
-const CACHE = 'gshare-v2';
+const CACHE = 'gshare-v3';
 const SHELL = ['/', '/styles.css', '/favicon.svg', '/manifest.webmanifest',
   '/js/app.js', '/js/icons.js', '/js/field.js', '/js/overlay.js', '/js/qr.js', '/js/i18n.js',
-  '/js/features.js', '/js/voice.js', '/js/viewport.js', '/js/privacy.js', '/js/replay.js', '/js/ui.js',
+  '/js/features.js', '/js/voice.js', '/js/viewport.js', '/js/privacy.js', '/js/replay.js', '/js/ui.js', '/js/extras.js',
   '/fonts/inter-tight-latin-wght-normal.woff2', '/fonts/jetbrains-mono-latin-wght-normal.woff2'];
 
 self.addEventListener('install', (e) => {
@@ -16,7 +16,7 @@ self.addEventListener('activate', (e) => {
 self.addEventListener('fetch', (e) => {
   const url = new URL(e.request.url);
   if (e.request.method !== 'GET' || url.origin !== location.origin) return;
-  if (url.pathname.startsWith('/ws') || url.pathname.startsWith('/api/') || url.pathname === '/config.json' || url.pathname === '/health') return;
+  if (url.pathname.startsWith('/vendor/') || url.pathname.startsWith('/ws') || url.pathname.startsWith('/api/') || url.pathname === '/config.json' || url.pathname === '/health') return;
 
   if (e.request.mode === 'navigate') {
     // rede primeiro (sempre a versão mais nova); offline cai no app em cache

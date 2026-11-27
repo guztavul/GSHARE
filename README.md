@@ -39,6 +39,12 @@ Compartilhamento de tela P2P, minimalista e interativo. Sem cadastro: crie uma s
 
 **Anotações.** Caneta, seta, retângulo, nota adesiva e passos numerados (botão da caneta → ferramenta).
 
+**Diferenciais.**
+- **Quadro branco colaborativo** (`W`): quando ninguém transmite, a tela vira uma página 16:9 onde todos desenham, com setas, notas e passos. Fica salvo para quem entra depois (até ~6 mil pontos) e volta quando a transmissão termina.
+- **Marca d'água contra vazamento** (anfitrião, no escudo): cada espectador vê o próprio nome, id e horário sobre a tela; também sai em capturas e gravações feitas pelo GSHARE.
+- **Copiar texto da tela** (`Q`): selecione uma área da transmissão e o texto vai para a área de transferência. OCR (Tesseract.js, PT/EN) roda no navegador; nada é enviado. Os arquivos (~12 MB) ficam em `public/vendor/tesseract` e só baixam no primeiro uso.
+- **Mini sala flutuante** (`U`): janela sempre por cima com a tela, chat, reações e campo de mensagem (Document Picture-in-Picture, Chrome/Edge).
+
 **Momentos e resumo.** `N` marca um momento: cada pessoa salva a captura com anotações. No menu `⋯`, **Baixar resumo da sessão** gera um HTML com participantes, momentos (com imagens) e chat.
 
 **Arquivos P2P.** Clipe no chat envia um arquivo direto entre navegadores (até 512 MB), sem passar pelo servidor.
@@ -116,6 +122,10 @@ As credenciais são temporárias (4 h) e entregues só a quem entrou numa sala, 
 | `B` | Borrar área |
 | `O` | Holofote |
 | `G` | Mapa de atenção |
+| `W` | Quadro branco |
+| `Q` | Copiar texto da tela |
+| `U` | Mini sala flutuante |
+| `?` | Lista de atalhos |
 | `L` | Copiar link |
 | `1`–`8` | Reações |
 | `Ctrl/⌘ + K` ou `?` | Paleta de comandos |

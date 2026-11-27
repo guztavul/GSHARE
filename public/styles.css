@@ -793,3 +793,56 @@ kbd {
   .dock-btn { width: 38px; height: 38px; }
   .panel { height: 80vh; }
 }
+
+/* ==========================================================================
+   QUADRO BRANCO, MARCA D'ÁGUA, OCR, MINI SALA FLUTUANTE
+   ========================================================================== */
+.board {
+  position: absolute; border-radius: 14px; background-color: #fbfbf8;
+  background-image: radial-gradient(rgba(10,10,11,.16) 1.2px, transparent 1.3px); background-size: 22px 22px;
+  box-shadow: 0 30px 80px -30px rgba(0,0,0,.8), inset 0 0 0 1px rgba(0,0,0,.06);
+}
+[data-theme="dark"] .board, :root:not([data-theme]) .board { background-color: #17171b; background-image: radial-gradient(rgba(255,255,255,.12) 1.2px, transparent 1.3px); }
+
+.watermark {
+  position: absolute; inset: 0; z-index: 7; pointer-events: none; opacity: .16; mix-blend-mode: difference;
+  background-repeat: repeat; background-size: 420px 220px;
+}
+
+.ocr-panel {
+  position: absolute; right: 16px; top: 72px; z-index: 12; width: min(380px, calc(100% - 32px)); padding: 14px;
+  border-radius: 16px; background: var(--surface-solid); border: 1px solid rgba(61,214,255,.5);
+  box-shadow: 0 24px 60px -20px rgba(0,0,0,.9); animation: pop .22s var(--ease);
+}
+.ocr-head { display: flex; align-items: center; justify-content: space-between; }
+.ocr-head .eyebrow { margin: 0; }
+.ocr-prog { height: 3px; border-radius: 2px; background: var(--line); margin: 10px 0 6px; overflow: hidden; }
+.ocr-prog span { display: block; height: 100%; width: 0; background: #3dd6ff; transition: width .2s; }
+.ocr-status { margin: 4px 0 8px; }
+.ocr-panel textarea {
+  width: 100%; min-height: 140px; max-height: 40vh; padding: 10px 12px; border-radius: 10px; border: 1px solid var(--line-2);
+  background: rgba(0,0,0,.25); color: var(--text); font: 13px/1.5 var(--mono); resize: vertical; outline: 0;
+}
+.ocr-actions { display: flex; justify-content: flex-end; margin-top: 8px; }
+.stage[data-tool="ocr"] #overlay { cursor: crosshair; }
+
+/* janela flutuante (Document Picture-in-Picture) */
+.pip-body { margin: 0; background: var(--bg); color: var(--text); font: 14px/1.45 var(--font); overflow: hidden; height: 100vh; }
+.pip { display: flex; flex-direction: column; height: 100vh; }
+.pip-top { display: flex; align-items: center; gap: 8px; padding: 8px 12px; border-bottom: 1px solid var(--line); }
+.pip-top b { font-size: 13px; letter-spacing: .06em; }
+.pip-count { margin-left: auto; color: var(--muted); }
+.pip-video { position: relative; aspect-ratio: 16 / 9; background: #000; overflow: hidden; flex: none; }
+.pip-video video { width: 100%; height: 100%; object-fit: contain; display: block; }
+.pip-video .reaction { font-size: 26px; }
+.pip-react { position: absolute; inset: 0; pointer-events: none; overflow: hidden; }
+.pip-wm { position: absolute; inset: 0; pointer-events: none; opacity: .16; mix-blend-mode: difference; background-size: 420px 220px; }
+.pip-empty { position: absolute; inset: 0; display: grid; place-items: center; }
+.pip-chat { list-style: none; margin: 0; padding: 10px 12px; flex: 1; overflow-y: auto; display: flex; flex-direction: column; gap: 6px; font-size: 13px; }
+.pip-chat li { animation: pop .2s var(--ease); word-wrap: break-word; }
+.pip-emojis { display: flex; justify-content: space-between; padding: 4px 8px; border-top: 1px solid var(--line); }
+.pip-emojis button { border: 0; background: transparent; font-size: 20px; width: 38px; height: 38px; border-radius: 10px; cursor: pointer; }
+.pip-emojis button:hover { background: rgba(255,255,255,.07); transform: scale(1.15); }
+.pip-form { display: flex; gap: 6px; padding: 8px; border-top: 1px solid var(--line); }
+.pip-form input { flex: 1; height: 36px; padding: 0 12px; border-radius: 10px; border: 1px solid var(--line-2); background: rgba(0,0,0,.25); color: var(--text); outline: 0; font: inherit; }
+.pip-form .btn { height: 36px; padding: 0 12px; font-size: 13px; }

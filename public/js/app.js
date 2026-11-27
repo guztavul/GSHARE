@@ -5,6 +5,7 @@ import { createOverlay } from './overlay.js';
 import { qrSvg } from './qr.js';
 import { createFeatures } from './features.js';
 import { createUI } from './ui.js';
+import { createExtras } from './extras.js';
 import { t, startI18n, getLang, setLang, LANGS } from './i18n.js';
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -82,6 +83,7 @@ const el = {
 let stopField = null;
 let overlay = null;
 let ui = null;
+let extras = null;
 
 // ---------------------------------------------------------------------------
 // Util
@@ -298,7 +300,13 @@ function showRoom(code) {
     overlay = createOverlay({
       canvas: el.overlay, video: el.video, stage: el.stage,
       send: (m) => wsSend(m), self: () => state.me,
+      board: () => !!extras?.boardVisible(),
       onShape: (kind, a, b, e) => {
+        if (kind === 'ocr') {
+          const x = Math.max(0, Math.min(a[0], b[0])), y = Math.max(0, Math.min(a[1], b[1]));
+          extras.ocr({ x, y, w: Math.min(1 - x, Math.abs(a[0] - b[0])), h: Math.min(1 - y, Math.abs(a[1] - b[1])) });
+          return;
+        }
         features.onShape(kind, a, b, e);
         if (kind === 'blur' || kind === 'spot') { overlay.setTool('none'); renderDock(); }
       },
@@ -424,6 +432,7 @@ function handle(m) {
       saveRecent(state.room);
       renderAll();
       features.onWelcome(m);
+      extras?.setBoard(m.boardOn, m.board);
       ui?.applyAccent(state.settings.accent);
       if (!sameId) ui?.maybeTour();
       break;
@@ -529,6 +538,12 @@ function handle(m) {
     case 'draw': overlay.remoteDraw(m); break;
     case 'clear': overlay.clear(); { const p = state.peers.get(m.from); if (p) toast(`${p.name} limpou a tinta`, p.color); } break;
     case 'react': spawnReaction(m.emoji, state.peers.get(m.from)); ui?.sound('pop'); break;
+    case 'board': {
+      extras?.setBoard(m.on, m.items);
+      const p = state.peers.get(m.by);
+      if (p && m.by !== state.me.id) toast(p.name + (m.on ? ' abriu o quadro branco' : ' fechou o quadro branco'), p.color);
+      break;
+    }
   }
 }
 
@@ -548,6 +563,8 @@ function onSettings(next, by) {
   }
   if (!inkAllowed() && overlay.getTool() !== 'none' && !['blur', 'spot'].includes(overlay.getTool())) overlay.setTool('none');
   features.onSettings(prev);
+  extras?.renderWatermark();
+  extras?.syncPip();
   ui?.applyAccent(state.settings.accent);
   renderAll();
   if (!el.popover.hidden && el.popover.classList.contains('sec')) el.popover.innerHTML = securityMenu();
@@ -894,6 +911,7 @@ function react(emoji) {
 function spawnReaction(emoji, who) {
   if (!EMOJIS.includes(emoji)) return;
   const r = document.createElement('div');
+  extras?.pipReact(emoji);
   r.className = 'reaction';
   r.style.left = `${8 + Math.random() * 84}%`;
   r.style.setProperty('--dx', `${(Math.random() - 0.5) * 120}px`);
@@ -919,6 +937,7 @@ function makeCompositor() {
         overlay.renderTo(ic, w, h);
         c.drawImage(ink, 0, 0);
       }
+      extras?.stamp(c, w, h);
     },
   };
 }
@@ -997,6 +1016,7 @@ function renderRecNotice() {
 }
 
 async function togglePip() {
+  if (extras?.wmOn()) { toast('Picture-in-picture desativado: a sala usa marca d’água', 'var(--muted)'); return; }
   try {
     if (document.pictureInPictureElement) await document.exitPictureInPicture();
     else if (el.video.classList.contains('on')) await el.video.requestPictureInPicture();
@@ -1014,8 +1034,9 @@ function setTool(t) {
   if (next === 'none') wsSend({ t: 'pointer', x: null });
   renderDock();
 }
+const hasVideoNow = () => el.video.classList.contains('on');
 function setToolDirect(tl) {
-  if (!['blur', 'spot', 'none'].includes(tl) && !inkAllowed()) { toast('Tinta e ponteiro desativados pelo anfitrião', 'var(--muted)'); return; }
+  if (!['blur', 'spot', 'ocr', 'none'].includes(tl) && !inkAllowed()) { toast('Tinta e ponteiro desativados pelo anfitrião', 'var(--muted)'); return; }
   overlay.setTool(tl);
   renderDock();
 }
@@ -1067,6 +1088,7 @@ function leaveRoom() {
   closePopover();
   if ($('#invite-dialog').open) $('#invite-dialog').close();
   features.onLeave();
+  extras?.onLeave();
   ui?.applyAccent('lime');
 }
 
@@ -1092,6 +1114,7 @@ function linkify(text) {
 }
 function addChat(m) {
   features.onChat(m);
+  extras?.pipChat(m);
   state.lastChatTs = Math.max(state.lastChatTs || 0, m.ts || 0);
   $('.chat-empty', el.chatList)?.remove();
   const li = document.createElement('li');
@@ -1121,6 +1144,7 @@ function addChat(m) {
 // Mantém o DOM leve em salas longas.
 /** Itens de chat especiais (ex.: arquivo) com a mesma lógica de não lidas. */
 function appendChatNode(li, m) {
+  extras?.pipChat(m);
   $('.chat-empty', el.chatList)?.remove();
   el.chatList.append(li);
   trimChat();
@@ -1215,7 +1239,7 @@ function renderStage() {
   $('#live-dot').classList.toggle('on', live);
   const presenting = amPresenter() || !!state.localStream;
   const hasVideo = el.video.classList.contains('on');
-  el.empty.hidden = presenting || hasVideo;
+  el.empty.hidden = presenting || hasVideo || !!extras?.boardVisible();
   const p = state.presenter && state.peers.get(state.presenter);
   const busy = !!p || state.waiting;
   $('#connecting').hidden = !busy;
@@ -1234,6 +1258,9 @@ function renderStage() {
   el.chatInput.placeholder = state.me.id && !chatAllowed() ? 'Chat desativado pelo anfitrião' : 'Mensagem…';
   renderVerify();
   ui?.onStage();
+  extras?.layoutBoard();
+  extras?.renderWatermark();
+  extras?.syncPip();
 }
 
 // ---------------------------------------------------------------------------
@@ -1272,6 +1299,7 @@ function renderInvite(target, inStage) {
         '<button type="button" class="btn btn-ghost" data-copy="link">' + icons.copy + ' Copiar link</button></div>' +
       '<div class="invite-actions">' +
         (inStage && CAN_SHARE ? '<button type="button" class="btn btn-primary" data-inv="share">' + (canPresentNow() ? icons.screen + ' Compartilhar minha tela' : icons.hand + ' Pedir para transmitir') + '</button>' : '') +
+        (inStage ? '<button type="button" class="btn btn-ghost" data-inv="board">' + icons.board + ' ' + 'Quadro branco' + '</button>' : '') +
         (navigator.share ? '<button type="button" class="btn btn-ghost" data-inv="native">' + icons.send + ' Enviar…</button>' : '') +
         '<a class="btn btn-ghost" href="' + wa + '" target="_blank" rel="noopener noreferrer">WhatsApp</a>' +
       '</div>' +
@@ -1301,6 +1329,7 @@ document.addEventListener('click', (e) => {
   const inv = e.target.closest('[data-inv]');
   if (!inv) return;
   if (inv.dataset.inv === 'share') startShare();
+  if (inv.dataset.inv === 'board') extras.toggleBoard();
   if (inv.dataset.inv === 'native') {
     navigator.share({ title: 'GSHARE', text: 'Entre na minha sala no GSHARE — código ' + fmtCode(state.room), url: roomUrl() }).catch(() => {});
   }
@@ -1422,6 +1451,7 @@ function renderDock() {
     dockBtn({ id: 'pen', icon: icons.pen, tip: inkAllowed() ? 'Tinta' : 'Desativado pelo anfitrião', key: 'D', active: fx.penActive, disabled: !inkAllowed() }),
     dockBtn({ id: 'react', icon: icons.smile, tip: reactAllowed() ? 'Reagir' : 'Desativado pelo anfitrião', key: '1–8', disabled: !reactAllowed() }),
     fx.replay,
+    hasVideoNow() ? dockBtn({ id: 'ocr', icon: icons.textscan, tip: 'Copiar texto da tela', key: 'Q' }) : dockBtn({ id: 'board', icon: icons.board, tip: 'Quadro branco', key: 'W', active: !!extras?.boardOn }),
     fx.hand,
     '<span class="sep"></span>',
     dockBtn({ id: 'invite', icon: icons.userPlus, tip: 'Convidar', key: 'I', cls: 'opt-hide' }),
@@ -1446,6 +1476,8 @@ const ACTIONS = {
   react: (btn) => openPopover(btn, reactMenu()),
   chat: () => setPanel(!state.panelOpen, 'chat'),
   invite: () => openInvite(),
+  board: () => extras.toggleBoard(),
+  ocr: () => extras.startOcr(),
   security: (btn) => openPopover(btn, securityMenu(), 'sec'),
   record: toggleRecording,
   snap: snapshot,
@@ -1500,6 +1532,7 @@ function securityMenu() {
       row('ink', 'Tinta e ponteiro dos outros', s.ink) +
       row('reactions', 'Reações', s.reactions) +
       row('chat', 'Chat', s.chat) +
+      row('watermark', 'Marca d’água com o nome de quem assiste', !!s.watermark) +
       features.securityRows(row) +
       ui.accentRow() +
       (state.presenter && state.presenter !== state.me.id ? '<button class="opt" data-stop><span>Encerrar transmissão atual</span><small>' + esc(state.peers.get(state.presenter)?.name || '') + '</small></button>' : '') +
@@ -1644,7 +1677,7 @@ window.addEventListener('keydown', (e) => {
   if (features.keydown(e, k)) return;
   const map = {
     s: ACTIONS.share, p: () => setTool('pointer'), d: () => setTool('pen'), e: clearInk,
-    c: ACTIONS.chat, i: () => openInvite(), k: () => { const b = $('[data-act="security"]'); if (b) openPopover(b, securityMenu(), 'sec'); }, f: toggleFullscreen, r: toggleRecording, t: snapshot, l: copyLink, '?': () => ui.shortcuts(),
+    c: ACTIONS.chat, i: () => openInvite(), w: () => extras.toggleBoard(), q: () => extras.startOcr(), u: () => extras.openPip(), k: () => { const b = $('[data-act="security"]'); if (b) openPopover(b, securityMenu(), 'sec'); }, f: toggleFullscreen, r: toggleRecording, t: snapshot, l: copyLink, '?': () => ui.shortcuts(),
   };
   if (map[k]) { e.preventDefault(); map[k](); return; }
   const n = Number(e.key);
@@ -1721,12 +1754,18 @@ const app = {
   makeCompositor, download, fmtCode, dockBtn, qualityMenu, setToolDirect, snapshot, togglePip, appendChatNode,
   overlay: () => overlay,
   toggleRecording: () => toggleRecording(),
-  setPanel, normalizeCode, ROOM_RE, navigate,
+  setPanel, normalizeCode, ROOM_RE, navigate, renderStage, canPresentNow, copyText, react, EMOJIS,
+  extras: () => extras,
   sound: (k) => ui?.sound(k),
   ui: () => ui,
 };
 const features = createFeatures(app);
 ui = createUI(app);
+extras = createExtras(app);
+COMMANDS.splice(COMMANDS.length - 1, 0,
+  { label: () => 'Quadro branco', icon: icons.board, key: 'W', run: () => extras.toggleBoard() },
+  { label: () => 'Copiar texto da tela', icon: icons.textscan, key: 'Q', when: hasVideoNow, run: () => extras.startOcr() },
+  { label: () => 'Mini sala flutuante', icon: icons.pip, key: 'U', run: () => extras.openPip() });
 ui.initOtp();
 ui.startDemo();
 if (location.hostname === 'localhost') window.__gs = { state, features, app }; // depuração local

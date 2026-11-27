@@ -465,6 +465,8 @@ ${S.chatLog.map((c) => `<div class="c"><span class="muted">${fmt(c.ts)}</span> <
       '<hr/><h6>' + t('Mídia') + '</h6>' +
       row('record', state.recorder ? t('Parar gravação') : t('Gravar (com anotações)'), 'R', !hasVideo && !state.recorder) +
       row('snap', t('Capturar imagem'), 'T', !hasVideo) +
+      row('minipip', t('Mini sala flutuante'), 'U') +
+      (hasVideo ? row('ocr', t('Copiar texto da tela'), 'Q') : '') +
       row('pip', 'Picture-in-picture', '', !hasVideo || !document.pictureInPictureEnabled) +
       (watching ? '<button class="opt" data-f="replay-toggle"><span>' + t('Buffer de replay') + '</span><span class="sw ' + (S.replayOn ? 'on' : '') + '"></span></button>' : '') +
       '<hr/><h6>' + t('Aparência') + '</h6>' +
@@ -510,6 +512,8 @@ ${S.chatLog.map((c) => `<div class="c"><span class="muted">${fmt(c.ts)}</span> <
       record: () => { close(); app.toggleRecording(); },
       snap: () => { close(); app.snapshot(); },
       pip: () => { close(); app.togglePip(); },
+      minipip: () => { close(); app.extras()?.openPip(); },
+      ocr: () => { close(); app.extras()?.startOcr(); },
       theme: () => { toggleTheme(); },
       lang: () => { cycleLang(); },
       install: () => { close(); install(); },
