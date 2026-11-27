@@ -207,13 +207,17 @@ export function createVoice(ctx) {
   let lastKey = '';
   setInterval(() => {
     const speaking = new Set();
+    const levels = new Map();
     for (const [id, m] of meters) {
       if (id === 'me' && !micActive()) continue;
       m.an.getFloatTimeDomainData(m.buf);
       let sum = 0;
       for (let i = 0; i < m.buf.length; i++) sum += m.buf[i] * m.buf[i];
-      if (Math.sqrt(sum / m.buf.length) > SPEAK_LEVEL) speaking.add(id);
+      const rms = Math.sqrt(sum / m.buf.length);
+      levels.set(id, rms);
+      if (rms > SPEAK_LEVEL) speaking.add(id);
     }
+    if (levels.size) ctx.onLevels?.(levels);
     const key = [...speaking].sort().join(',');
     if (key !== lastKey) { lastKey = key; ctx.onSpeaking(speaking); }
   }, 150);

@@ -15,6 +15,14 @@
   <link rel="modulepreload" href="/js/field.js" />
   <link rel="modulepreload" href="/js/overlay.js" />
   <link rel="modulepreload" href="/js/qr.js" />
+  <link rel="modulepreload" href="/js/i18n.js" />
+  <link rel="modulepreload" href="/js/features.js" />
+  <link rel="modulepreload" href="/js/voice.js" />
+  <link rel="modulepreload" href="/js/viewport.js" />
+  <link rel="modulepreload" href="/js/privacy.js" />
+  <link rel="modulepreload" href="/js/replay.js" />
+  <link rel="modulepreload" href="/js/ui.js" />
+  <link rel="preload" href="/fonts/inter-tight-latin-wght-normal.woff2" as="font" type="font/woff2" crossorigin />
 </head>
 <body>
   <!-- ======================= LANDING ======================= -->
@@ -40,7 +48,10 @@
           <kbd>↵</kbd>
         </button>
         <form id="join-form" class="join" autocomplete="off">
-          <input id="join-code" class="mono" placeholder="ABC-123 ou link" maxlength="200" spellcheck="false" autocapitalize="characters" aria-label="Código ou link da sala" />
+          <div id="otp" class="otp" role="group" aria-label="Código da sala">
+            <input class="mono" maxlength="1" autocomplete="off" spellcheck="false" aria-label="1" /><input class="mono" maxlength="1" autocomplete="off" spellcheck="false" aria-label="2" /><input class="mono" maxlength="1" autocomplete="off" spellcheck="false" aria-label="3" /><span class="otp-dash">-</span><input class="mono" maxlength="1" autocomplete="off" spellcheck="false" aria-label="4" /><input class="mono" maxlength="1" autocomplete="off" spellcheck="false" aria-label="5" /><input class="mono" maxlength="1" autocomplete="off" spellcheck="false" aria-label="6" />
+          </div>
+          <input id="join-code" type="hidden" />
           <button class="btn btn-ghost" type="submit">Entrar</button>
         </form>
       </div>
@@ -58,6 +69,25 @@
         <li><b>04</b> Atalhos e paleta <kbd>Ctrl</kbd><kbd>K</kbd></li>
       </ul>
     </main>
+
+    <div id="demo" class="demo" aria-hidden="true">
+      <div class="demo-win">
+        <div class="demo-bar"><i></i><i></i><i></i><span class="mono" translate="no">gshare · K7M-2QX</span><b class="demo-live mono">● AO VIVO</b></div>
+        <div class="demo-screen">
+          <div class="demo-side"><span></span><span></span><span></span><span></span></div>
+          <div class="demo-main">
+            <div class="demo-kpis"><div><small>receita</small><b>R$ 84k</b></div><div><small>usuários</small><b>12.4k</b></div><div><small>retenção</small><b>68%</b></div></div>
+            <div class="demo-chart"><i style="--h:38%"></i><i style="--h:52%"></i><i style="--h:44%"></i><i style="--h:70%"></i><i style="--h:58%"></i><i style="--h:92%"></i><i style="--h:66%"></i></div>
+          </div>
+          <svg class="demo-ink" viewBox="0 0 400 240" preserveAspectRatio="none"><path d="M262 58 C 300 36, 344 52, 338 88 C 332 122, 280 124, 258 100 C 240 80, 246 62, 262 58"/></svg>
+          <div class="demo-cursor c1"><span>Ana</span></div>
+          <div class="demo-cursor c2"><span>Leo</span></div>
+          <div class="demo-react"></div>
+          <div class="demo-chat"></div>
+        </div>
+      </div>
+      <div class="demo-people"><span style="background:#3dd6ff">A</span><span style="background:#ff6b9d">L</span><span style="background:#ffb13d">B</span><em class="mono">+12 assistindo</em></div>
+    </div>
   </section>
 
   <!-- ======================= ROOM ======================= -->
@@ -79,6 +109,7 @@
     </header>
 
     <main id="stage" class="stage">
+      <canvas id="ambient" class="ambient" aria-hidden="true"></canvas>
       <div id="viewport" class="viewport">
         <video id="video" playsinline autoplay muted></video>
         <canvas id="heat" class="heat" hidden></canvas>
@@ -86,6 +117,8 @@
       </div>
       <div id="bubbles" class="bubbles" hidden></div>
       <div id="poll" class="poll" hidden></div>
+      <div id="chat-feed" class="chat-feed" aria-live="polite"></div>
+      <div id="mirror" class="mirror" hidden><video muted autoplay playsinline></video><span class="mono">o que os outros veem</span></div>
       <button id="zoom-pill" class="pill zoom-pill mono small" hidden title="Resetar zoom"><span>100%</span> ✕</button>
       <div id="paused-badge" class="pill paused-badge small" hidden></div>
       <div id="reactions" class="reactions" aria-hidden="true"></div>
@@ -166,6 +199,22 @@
         <button class="btn btn-primary" value="ok">Publicar enquete</button>
       </div>
     </form>
+  </dialog>
+
+  <dialog id="keys" class="dialog keys">
+    <button class="icon-btn dialog-x" data-close title="Fechar"><svg class="i" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+    <p class="eyebrow mono">// atalhos</p>
+    <h3>Atalhos de teclado</h3>
+    <div class="keys-grid">
+      <section><h6>Transmissão</h6>
+        <p><kbd>S</kbd> Compartilhar / parar</p><p><kbd>X</kbd> Pausar</p><p><kbd>B</kbd> Borrar área</p><p><kbd>O</kbd> Holofote</p><p><kbd>G</kbd> Mapa de atenção</p><p><kbd>R</kbd> Gravar</p><p><kbd>T</kbd> Capturar imagem</p></section>
+      <section><h6>Interação</h6>
+        <p><kbd>P</kbd> Ponteiro laser</p><p><kbd>D</kbd> Tinta</p><p><kbd>E</kbd> Limpar tinta de todos</p><p><kbd>1</kbd>–<kbd>8</kbd> Reações</p><p><kbd>H</kbd> Levantar a mão</p><p><kbd>N</kbd> Marcar momento</p></section>
+      <section><h6>Voz e vídeo</h6>
+        <p><kbd>M</kbd> Microfone</p><p><kbd>Espaço</kbd> Segurar para falar</p><p><kbd>V</kbd> Câmera</p><p><kbd>←</kbd> Voltar 30s</p><p><kbd>0</kbd> <kbd>+</kbd> <kbd>-</kbd> Zoom</p><p><kbd>F</kbd> Tela cheia</p></section>
+      <section><h6>Sala</h6>
+        <p><kbd>I</kbd> Convidar</p><p><kbd>C</kbd> Chat</p><p><kbd>K</kbd> Segurança</p><p><kbd>L</kbd> Copiar link</p><p><kbd>Ctrl</kbd> <kbd>K</kbd> Paleta de comandos</p><p><kbd>?</kbd> Esta lista</p></section>
+    </div>
   </dialog>
 
   <dialog id="palette" class="dialog palette">

@@ -27,7 +27,9 @@ export const DEFAULT_SETTINGS = Object.freeze({
   reactions: true,
   chat: true,
   voice: true,      // participantes podem usar microfone/câmera
+  accent: 'lime',   // cor de destaque da sala
 });
+export const ACCENTS = ['lime', 'cyan', 'pink', 'orange'];
 
 export const clean = (s, max) => String(s ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, max);
 const isColor = (c) => typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c);
@@ -358,6 +360,7 @@ export class RoomCore {
         const s = msg.settings, cur = st.settings;
         for (const k of ['lobby', 'locked', 'ink', 'reactions', 'chat', 'voice']) if (typeof s[k] === 'boolean') cur[k] = s[k];
         if (s.present === 'host' || s.present === 'all') cur.present = s.present;
+        if (ACCENTS.includes(s.accent)) cur.accent = s.accent;
         await this.commit();
         this.sendAll({ t: 'settings', settings: cur, by: d.id });
         // Sala de espera desligada: libera quem estava aguardando.

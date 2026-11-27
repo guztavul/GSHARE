@@ -4,6 +4,7 @@ import { startField } from './field.js';
 import { createOverlay } from './overlay.js';
 import { qrSvg } from './qr.js';
 import { createFeatures } from './features.js';
+import { createUI } from './ui.js';
 import { t, startI18n, getLang, setLang, LANGS } from './i18n.js';
 
 const $ = (s, el = document) => el.querySelector(s);
@@ -80,6 +81,7 @@ const el = {
 
 let stopField = null;
 let overlay = null;
+let ui = null;
 
 // ---------------------------------------------------------------------------
 // Util
@@ -205,9 +207,12 @@ function route() {
 }
 
 function navigate(path) {
-  if (state.room) leaveRoom();
-  history.pushState(null, '', path);
-  route();
+  const go = () => {
+    if (state.room) leaveRoom();
+    history.pushState(null, '', path);
+    route();
+  };
+  if (ui) ui.transition(go); else go();
 }
 
 document.addEventListener('click', (e) => {
@@ -419,6 +424,8 @@ function handle(m) {
       saveRecent(state.room);
       renderAll();
       features.onWelcome(m);
+      ui?.applyAccent(state.settings.accent);
+      if (!sameId) ui?.maybeTour();
       break;
     }
     case 'error': {
@@ -472,6 +479,7 @@ function handle(m) {
       const known = state.peers.has(m.peer.id);
       state.peers.set(m.peer.id, m.peer);
       if (!known && !m.resumed) {
+        ui?.sound('join');
         toast(m.peer.name + ' entrou', m.peer.color);
         sysChat(m.peer.name + ' entrou');
       }
@@ -496,7 +504,7 @@ function handle(m) {
       renderRecNotice();
       closePc(m.id);
       overlay.removePeer(m.id);
-      if (p) { toast(`${p.name} saiu`, p.color); sysChat(`${p.name} saiu`); }
+      if (p) { ui?.sound('leave'); toast(`${p.name} saiu`, p.color); sysChat(`${p.name} saiu`); }
       renderAll();
       break;
     }
@@ -520,7 +528,7 @@ function handle(m) {
     case 'pointer': overlay.remotePointer(m.from, m, state.peers.get(m.from)); break;
     case 'draw': overlay.remoteDraw(m); break;
     case 'clear': overlay.clear(); { const p = state.peers.get(m.from); if (p) toast(`${p.name} limpou a tinta`, p.color); } break;
-    case 'react': spawnReaction(m.emoji, state.peers.get(m.from)); break;
+    case 'react': spawnReaction(m.emoji, state.peers.get(m.from)); ui?.sound('pop'); break;
   }
 }
 
@@ -540,6 +548,7 @@ function onSettings(next, by) {
   }
   if (!inkAllowed() && overlay.getTool() !== 'none' && !['blur', 'spot'].includes(overlay.getTool())) overlay.setTool('none');
   features.onSettings(prev);
+  ui?.applyAccent(state.settings.accent);
   renderAll();
   if (!el.popover.hidden && el.popover.classList.contains('sec')) el.popover.innerHTML = securityMenu();
 }
@@ -1058,6 +1067,7 @@ function leaveRoom() {
   closePopover();
   if ($('#invite-dialog').open) $('#invite-dialog').close();
   features.onLeave();
+  ui?.applyAccent('lime');
 }
 
 // ---------------------------------------------------------------------------
@@ -1105,7 +1115,7 @@ function addChat(m) {
   if (m.from !== state.me.id && !(state.panelOpen && state.panelTab === 'chat')) {
     state.unread++;
     renderBadge();
-    if (!state.panelOpen) toast(`${m.name}: ${m.text.slice(0, 60)}`, m.color);
+    if (!state.panelOpen) ui?.chatOverlay(m);
   }
 }
 // Mantém o DOM leve em salas longas.
@@ -1118,7 +1128,7 @@ function appendChatNode(li, m) {
   if (m.from !== state.me.id && !(state.panelOpen && state.panelTab === 'chat')) {
     state.unread++;
     renderBadge();
-    if (!state.panelOpen) toast(m.name + ': ' + (m.file || ''), m.color);
+    if (!state.panelOpen) ui?.chatOverlay(m);
   }
 }
 function trimChat() {
@@ -1223,6 +1233,7 @@ function renderStage() {
   el.chatInput.disabled = !chatOk;
   el.chatInput.placeholder = state.me.id && !chatAllowed() ? 'Chat desativado pelo anfitrião' : 'Mensagem…';
   renderVerify();
+  ui?.onStage();
 }
 
 // ---------------------------------------------------------------------------
@@ -1336,7 +1347,7 @@ function renderPeople() {
     if (p.away) li.className = 'away';
     li.innerHTML = '<span class="avatar" data-sid="' + esc(p.me ? state.me.id : p.id) + '" style="background:' + p.color + '" translate="no">' + esc(initials(p.name)) + '</span>' +
       '<span class="pinfo"><span><span translate="no">' + esc(p.name) + '</span>' + (p.me ? ' <span class="muted">(você)</span>' : '') + features.peopleExtras(p) + '</span>' +
-      (sas ? '<small title="Código de verificação">🔒 ' + sas + '</small>' : '') + '</span>' +
+      (sas ? '<small title="Código de verificação">🔒 ' + sas + (state.localStream ? '<span class="qdot" data-qid="' + esc(p.id) + '"></span>' : '') + '</small>' : '') + '</span>' +
       tag + (acts || (!state.me.host ? features.peopleActs(p) : ''));
     list.append(li);
   }
@@ -1410,6 +1421,7 @@ function renderDock() {
     dockBtn({ id: 'pointer', icon: icons.pointer, tip: inkAllowed() ? 'Ponteiro laser' : 'Desativado pelo anfitrião', key: 'P', active: tool === 'pointer', disabled: !inkAllowed() }),
     dockBtn({ id: 'pen', icon: icons.pen, tip: inkAllowed() ? 'Tinta' : 'Desativado pelo anfitrião', key: 'D', active: fx.penActive, disabled: !inkAllowed() }),
     dockBtn({ id: 'react', icon: icons.smile, tip: reactAllowed() ? 'Reagir' : 'Desativado pelo anfitrião', key: '1–8', disabled: !reactAllowed() }),
+    fx.replay,
     fx.hand,
     '<span class="sep"></span>',
     dockBtn({ id: 'invite', icon: icons.userPlus, tip: 'Convidar', key: 'I', cls: 'opt-hide' }),
@@ -1489,6 +1501,7 @@ function securityMenu() {
       row('reactions', 'Reações', s.reactions) +
       row('chat', 'Chat', s.chat) +
       features.securityRows(row) +
+      ui.accentRow() +
       (state.presenter && state.presenter !== state.me.id ? '<button class="opt" data-stop><span>Encerrar transmissão atual</span><small>' + esc(state.peers.get(state.presenter)?.name || '') + '</small></button>' : '') +
       '<hr/>';
   } else {
@@ -1631,7 +1644,7 @@ window.addEventListener('keydown', (e) => {
   if (features.keydown(e, k)) return;
   const map = {
     s: ACTIONS.share, p: () => setTool('pointer'), d: () => setTool('pen'), e: clearInk,
-    c: ACTIONS.chat, i: () => openInvite(), k: () => { const b = $('[data-act="security"]'); if (b) openPopover(b, securityMenu(), 'sec'); }, f: toggleFullscreen, r: toggleRecording, t: snapshot, l: copyLink, '?': openPalette,
+    c: ACTIONS.chat, i: () => openInvite(), k: () => { const b = $('[data-act="security"]'); if (b) openPopover(b, securityMenu(), 'sec'); }, f: toggleFullscreen, r: toggleRecording, t: snapshot, l: copyLink, '?': () => ui.shortcuts(),
   };
   if (map[k]) { e.preventDefault(); map[k](); return; }
   const n = Number(e.key);
@@ -1659,6 +1672,10 @@ async function updateStats() {
           if (!codec && r.codecId) codec = (rep.get(r.codecId)?.mimeType || '').split('/')[1] || '';
         }
       });
+      let rtt = 0, loss = 0;
+      rep.forEach((r) => { if (r.type === 'remote-inbound-rtp' && r.kind === 'video') { rtt = r.roundTripTime || 0; loss = r.fractionLost || 0; } });
+      const q = loss > 0.08 || rtt > 0.4 ? 'bad' : loss > 0.02 || rtt > 0.2 ? 'ok' : 'good';
+      document.querySelectorAll('.qdot[data-qid="' + pid + '"]').forEach((d) => { d.className = 'qdot ' + q; d.title = Math.round(rtt * 1000) + ' ms · ' + Math.round(loss * 100) + '% perda'; });
       const last = state.stats.last.get(pid);
       if (last) kbps += ((b - last.b) * 8) / (now - last.t);
       state.stats.last.set(pid, { b, t: now });
@@ -1704,8 +1721,14 @@ const app = {
   makeCompositor, download, fmtCode, dockBtn, qualityMenu, setToolDirect, snapshot, togglePip, appendChatNode,
   overlay: () => overlay,
   toggleRecording: () => toggleRecording(),
+  setPanel, normalizeCode, ROOM_RE, navigate,
+  sound: (k) => ui?.sound(k),
+  ui: () => ui,
 };
 const features = createFeatures(app);
+ui = createUI(app);
+ui.initOtp();
+ui.startDemo();
 if (location.hostname === 'localhost') window.__gs = { state, features, app }; // depuração local
 COMMANDS.splice(COMMANDS.length - 1, 0, ...features.commands());
 

@@ -1,10 +1,11 @@
 // Service worker do GSHARE: abre o app instantaneamente e funciona como app instalado.
 // Sempre rede primeiro; o cache só serve quando está offline.
 // Nunca intercepta WebSocket, API ou configuração.
-const CACHE = 'gshare-v1';
+const CACHE = 'gshare-v2';
 const SHELL = ['/', '/styles.css', '/favicon.svg', '/manifest.webmanifest',
   '/js/app.js', '/js/icons.js', '/js/field.js', '/js/overlay.js', '/js/qr.js', '/js/i18n.js',
-  '/js/features.js', '/js/voice.js', '/js/viewport.js', '/js/privacy.js', '/js/replay.js'];
+  '/js/features.js', '/js/voice.js', '/js/viewport.js', '/js/privacy.js', '/js/replay.js', '/js/ui.js',
+  '/fonts/inter-tight-latin-wght-normal.woff2', '/fonts/jetbrains-mono-latin-wght-normal.woff2'];
 
 self.addEventListener('install', (e) => {
   e.waitUntil(caches.open(CACHE).then((c) => c.addAll(SHELL)).then(() => self.skipWaiting()));

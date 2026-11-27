@@ -37,6 +37,12 @@ export function createFeatures(app) {
     relay: () => state.relay && state.turn,
     onChange: () => { renderBubbles(); app.renderDock(); app.renderPeople(); },
     onSpeaking: (set) => { S.speaking = new Set([...set].map((id) => (id === 'me' ? state.me.id : id))); paintSpeaking(); },
+    onLevels: (lv) => {
+      for (const [id, v] of lv) {
+        const sid = id === 'me' ? state.me.id : id;
+        document.querySelectorAll('[data-sid="' + sid + '"]').forEach((n) => n.style.setProperty('--lvl', Math.min(1, v * 8).toFixed(2)));
+      }
+    },
     onFile: onFileProgress,
     toast: (txt, c) => app.toast(txt, c),
   });
@@ -82,6 +88,7 @@ export function createFeatures(app) {
     bubbles.addEventListener('pointerdown', (e) => {
       const r = bubbles.getBoundingClientRect(), p = bubbles.offsetParent.getBoundingClientRect();
       d = { x: e.clientX, y: e.clientY, l: r.left - p.left, t: r.top - p.top };
+      bubbles.classList.add('dragging');
       bubbles.setPointerCapture(e.pointerId);
     });
     bubbles.addEventListener('pointermove', (e) => {
@@ -90,7 +97,17 @@ export function createFeatures(app) {
       bubbles.style.top = d.t + e.clientY - d.y + 'px';
       bubbles.style.bottom = 'auto';
     });
-    bubbles.addEventListener('pointerup', () => { d = null; });
+    bubbles.addEventListener('pointerup', () => {
+      if (!d) return;
+      d = null;
+      bubbles.classList.remove('dragging');
+      const p = bubbles.offsetParent.getBoundingClientRect(), r = bubbles.getBoundingClientRect();
+      const m = 16;
+      const left = r.left - p.left + r.width / 2 < p.width / 2 ? m : p.width - r.width - m;
+      const top = r.top - p.top + r.height / 2 < p.height / 2 ? m + 56 : p.height - r.height - m - 80;
+      bubbles.style.left = left + 'px';
+      bubbles.style.top = Math.max(m, top) + 'px';
+    });
   }
 
   // ---------------------------------------------------------------- zoom local
@@ -112,13 +129,24 @@ export function createFeatures(app) {
   const privacy = createPrivacy({
     source: () => state.localStream?.getVideoTracks()[0] || null,
     senders: () => [...state.pcs.values()].flatMap((pc) => pc.getSenders().filter((s) => s.track?.kind === 'video' || (s.track === null && s._gshareVideo))),
-    onChange: () => { renderPaused(); app.renderDock(); },
+    onChange: () => { renderPaused(); renderMirror(); app.renderDock(); },
   });
   function renderPaused() {
     const b = $('#paused-badge');
     const mine = !!state.localStream && privacy.paused;
     b.hidden = !(mine || (S.paused && !state.localStream && state.presenter));
     b.textContent = mine ? t('⏸ Pausado — os outros veem a imagem congelada') : t('⏸ Transmissão pausada pelo apresentador');
+  }
+  // Miniatura "o que os outros veem" quando há borrão ou pausa.
+  function renderMirror() {
+    const m = $('#mirror');
+    const show = !!state.localStream && (privacy.paused || privacy.zones.length > 0);
+    m.hidden = !show;
+    if (!show) { m.querySelector('video').srcObject = null; return; }
+    m.classList.toggle('paused', privacy.paused);
+    const out = privacy.output() || state.localStream.getVideoTracks()[0];
+    const v = m.querySelector('video');
+    if (v.srcObject?.getVideoTracks()[0] !== out) { v.srcObject = new MediaStream([out]); v.play().catch(() => {}); }
   }
   async function togglePause() {
     if (!state.localStream) return;
@@ -442,6 +470,9 @@ ${S.chatLog.map((c) => `<div class="c"><span class="muted">${fmt(c.ts)}</span> <
       '<hr/><h6>' + t('Aparência') + '</h6>' +
       row('theme', document.documentElement.dataset.theme === 'light' ? t('Tema escuro') : t('Tema claro'), '') +
       row('lang', t('Idioma') + ': ' + getLang().toUpperCase(), '') +
+      '<button class="opt" data-f="sound"><span>' + t('Sons da interface') + '</span><span class="sw ' + (app.ui()?.soundOn ? 'on' : '') + '"></span></button>' +
+      '<button class="opt" data-f="ambient"><span>' + t('Brilho ambiente') + '</span><span class="sw ' + (app.ui()?.ambientOn ? 'on' : '') + '"></span></button>' +
+      row('keys', t('Atalhos de teclado'), '?') +
       row('install', t('Instalar como app'), '');
   }
   function shapesMenu(penHtml) {
@@ -482,10 +513,13 @@ ${S.chatLog.map((c) => `<div class="c"><span class="muted">${fmt(c.ts)}</span> <
       theme: () => { toggleTheme(); },
       lang: () => { cycleLang(); },
       install: () => { close(); install(); },
+      sound: () => { app.ui()?.toggleSound(); },
+      ambient: () => { app.ui()?.toggleAmbient(); },
+      keys: () => { close(); app.ui()?.shortcuts(); },
     };
     await actions[k]?.();
     // re-renderiza o popover aberto
-    if (!el.popover.hidden && ['pause', 'heat', 'replay-toggle', 'theme', 'lang'].includes(k)) {
+    if (!el.popover.hidden && ['pause', 'heat', 'replay-toggle', 'theme', 'lang', 'sound', 'ambient'].includes(k)) {
       el.popover.innerHTML = el.popover.classList.contains('present') ? presentMenu(app.qualityMenu()) : moreMenu();
     }
   });
@@ -524,7 +558,7 @@ ${S.chatLog.map((c) => `<div class="c"><span class="muted">${fmt(c.ts)}</span> <
           const fresh = S.hands.filter((id) => !before.has(id) && id !== state.me.id);
           if (fresh.length && (state.me.host || state.presenter === state.me.id)) {
             const p = state.peers.get(fresh[0]);
-            if (p) { app.toast('✋ ' + p.name + ' ' + t('levantou a mão'), p.color, 4000); beep(); }
+            if (p) { app.toast('✋ ' + p.name + ' ' + t('levantou a mão'), p.color, 4000); app.sound('hand'); }
           }
           app.renderPeople();
           app.renderDock();
@@ -539,7 +573,7 @@ ${S.chatLog.map((c) => `<div class="c"><span class="muted">${fmt(c.ts)}</span> <
         }
         case 'moment': captureMoment(m); return true;
         case 'shape': app.overlay().addShape(m); return true;
-        case 'knock': beep(); return false;
+        case 'knock': app.sound('knock'); return false;
         default: return false;
       }
     },
@@ -567,6 +601,7 @@ ${S.chatLog.map((c) => `<div class="c"><span class="muted">${fmt(c.ts)}</span> <
     onShareStart() { renderPaused(); },
     onShareStop() {
       privacy.stop();
+      renderMirror();
       app.overlay().setZones([]);
       if (S.heatOn) toggleHeat(false);
       if (S.spot) { S.spot = null; }
@@ -590,6 +625,7 @@ ${S.chatLog.map((c) => `<div class="c"><span class="muted">${fmt(c.ts)}</span> <
         present: sharing ? app.dockBtn({ id: 'present', icon: icons.sliders, tip: t('Apresentação: qualidade, pausa, borrar, holofote'), active: privacy.paused || privacy.zones.length > 0 || S.heatOn }) : '',
         media: app.dockBtn({ id: 'mic', icon: voice.micOn ? icons.mic : icons.micOff, tip: talk ? (voice.micOn ? t('Silenciar') : t('Ligar microfone')) + ' · M (' + t('segure Espaço para falar') + ')' : t('Desativado pelo anfitrião'), active: voice.micOn, disabled: !talk }) +
           app.dockBtn({ id: 'cam', icon: voice.camOn ? icons.cam : icons.camOff, tip: talk ? (voice.camOn ? t('Desligar câmera') : t('Ligar câmera')) : t('Desativado pelo anfitrião'), key: 'V', active: voice.camOn, disabled: !talk }),
+        replay: !sharing && state.presenter && replay.supported ? app.dockBtn({ id: 'replay', icon: icons.replay, tip: t('Voltar 30s'), key: '←', disabled: !replay.active }) : '',
         hand: app.dockBtn({ id: 'hand', icon: icons.hand, tip: myHand() ? t('Baixar a mão') : t('Levantar a mão'), key: 'H', active: myHand() }),
         more: app.dockBtn({ id: 'more', icon: icons.more, tip: t('Mais: momentos, resumo, enquete, replay, gravar, tema, idioma') }),
         penActive: ['pen', 'arrow', 'rect', 'text', 'step'].includes(tool),
@@ -600,6 +636,7 @@ ${S.chatLog.map((c) => `<div class="c"><span class="muted">${fmt(c.ts)}</span> <
       mic: () => voice.setMic(!voice.micOn),
       cam: () => voice.setCam(!voice.camOn),
       hand: toggleHand,
+      replay: () => openReplay(),
       more: (btn) => app.openPopover(btn, moreMenu(), 'more'),
     },
     shapesMenu,
