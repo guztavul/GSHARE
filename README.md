@@ -144,7 +144,7 @@ Modo desenvolvimento (reinicia ao salvar): `npm run dev`.
 | `ALLOWED_ORIGINS` | — | Outras origens aceitas no WebSocket, separadas por vírgula |
 | `TURN_KEY_ID` / `TURN_KEY_API_TOKEN` | — | TURN do Cloudflare Realtime (credenciais efêmeras) |
 | `TRUST_PROXY` | — | `1` para usar `X-Forwarded-For`/`CF-Connecting-IP` no limite por IP (Node atrás de proxy) |
-| `ICE_SERVERS` | STUN do Google | JSON com servidores ICE, ex.: `[{"urls":"stun:stun.l.google.com:19302"},{"urls":"turn:turn.exemplo.com:3478","username":"u","credential":"p"}]` |
+| `ICE_SERVERS` | STUN do Cloudflare + Google | JSON com servidores ICE, ex.: `[{"urls":"stun:stun.l.google.com:19302"},{"urls":"turn:turn.exemplo.com:3478","username":"u","credential":"p"}]` |
 
 Em redes corporativas ou NAT simétrico, a conexão P2P pode falhar sem um servidor **TURN** (ex.: [coturn](https://github.com/coturn/coturn) ou um serviço gerenciado). Configure-o em `ICE_SERVERS`.
 
