@@ -1,0 +1,131 @@
+<!doctype html>
+<html lang="pt-BR">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+  <title>GSHARE — compartilhe sua tela em um clique</title>
+  <meta name="description" content="Compartilhamento de tela P2P, instantâneo, sem cadastro. Ponteiros ao vivo, tinta que desaparece, reações e chat." />
+  <meta name="theme-color" content="#0a0a0b" />
+  <link rel="icon" href="/favicon.svg" type="image/svg+xml" />
+  <link rel="stylesheet" href="/styles.css" />
+</head>
+<body>
+  <!-- ======================= LANDING ======================= -->
+  <section id="landing" class="view" hidden>
+    <canvas id="field" aria-hidden="true"></canvas>
+
+    <header class="topbar">
+      <a href="/" class="brand" data-link><span class="brand-dot"></span>gshare</a>
+      <span class="muted mono small">p2p · sem cadastro · criptografado</span>
+    </header>
+
+    <main class="hero">
+      <p class="eyebrow mono">// compartilhamento de tela</p>
+      <h1 class="title">
+        Mostre.<br />
+        <span class="title-outline">Não explique.</span>
+      </h1>
+      <p class="lede">Abra uma sala, envie o link e comece a transmitir. Quem assiste pode apontar, rabiscar e reagir direto na sua tela — em tempo real.</p>
+
+      <div class="cta">
+        <button id="create-room" class="btn btn-primary btn-lg magnetic">
+          <span>Criar sala</span>
+          <kbd>↵</kbd>
+        </button>
+        <form id="join-form" class="join" autocomplete="off">
+          <input id="join-code" class="mono" placeholder="código da sala" maxlength="32" spellcheck="false" aria-label="Código da sala" />
+          <button class="btn btn-ghost" type="submit">Entrar</button>
+        </form>
+      </div>
+
+      <ul class="features mono small">
+        <li><b>01</b> WebRTC ponto a ponto</li>
+        <li><b>02</b> Ponteiros e tinta efêmera</li>
+        <li><b>03</b> Gravação e captura locais</li>
+        <li><b>04</b> Atalhos e paleta <kbd>Ctrl</kbd><kbd>K</kbd></li>
+      </ul>
+    </main>
+  </section>
+
+  <!-- ======================= ROOM ======================= -->
+  <section id="room" class="view" hidden>
+    <header class="topbar room-top">
+      <a href="/" class="brand" data-link><span class="brand-dot"></span>gshare</a>
+
+      <button id="room-code" class="pill mono" title="Copiar link da sala">
+        <span class="live-dot" id="live-dot"></span>
+        <span id="room-code-text">—</span>
+        <svg class="i" viewBox="0 0 24 24"><rect x="9" y="9" width="11" height="11" rx="2"/><path d="M5 15V5a2 2 0 0 1 2-2h10"/></svg>
+      </button>
+
+      <div class="top-right">
+        <span id="stats" class="pill mono small" hidden></span>
+        <div id="avatars" class="avatars" title="Participantes"></div>
+      </div>
+    </header>
+
+    <main id="stage" class="stage">
+      <video id="video" playsinline autoplay muted></video>
+      <canvas id="overlay"></canvas>
+      <div id="reactions" class="reactions" aria-hidden="true"></div>
+
+      <div id="empty" class="empty">
+        <div class="empty-ring"><span></span><span></span><span></span></div>
+        <h2 id="empty-title">Ninguém está transmitindo</h2>
+        <p id="empty-sub" class="muted">Compartilhe sua tela ou aguarde alguém começar.</p>
+        <button id="empty-share" class="btn btn-primary">Compartilhar minha tela</button>
+      </div>
+
+      <button id="unmute" class="pill unmute" hidden>🔊 Ativar som</button>
+      <div id="rec-badge" class="pill rec-badge mono small" hidden><span class="rec-dot"></span><span id="rec-time">00:00</span></div>
+    </main>
+
+    <nav id="dock" class="dock" aria-label="Controles"></nav>
+
+    <aside id="panel" class="panel" aria-label="Painel">
+      <div class="panel-tabs">
+        <button class="tab active" data-tab="chat">Chat <span id="chat-badge" class="badge" hidden>0</span></button>
+        <button class="tab" data-tab="people">Pessoas <span id="people-count" class="muted">1</span></button>
+        <button class="icon-btn" id="panel-close" title="Fechar (C)"><svg class="i" viewBox="0 0 24 24"><path d="M6 6l12 12M18 6L6 18"/></svg></button>
+      </div>
+      <div class="panel-body" data-pane="chat">
+        <ol id="chat-list" class="chat-list"></ol>
+        <p id="typing" class="typing muted small" hidden></p>
+        <form id="chat-form" class="chat-form" autocomplete="off">
+          <input id="chat-input" placeholder="Mensagem…" maxlength="600" />
+          <button class="icon-btn" type="submit" title="Enviar"><svg class="i" viewBox="0 0 24 24"><path d="M4 12l16-8-6 16-2-7-8-1z"/></svg></button>
+        </form>
+      </div>
+      <div class="panel-body" data-pane="people" hidden>
+        <ul id="people-list" class="people-list"></ul>
+      </div>
+    </aside>
+  </section>
+
+  <!-- ======================= MODAIS ======================= -->
+  <dialog id="join-dialog" class="dialog">
+    <form method="dialog" id="name-form">
+      <p class="eyebrow mono">// entrando em <span id="join-room-name"></span></p>
+      <h3>Como você quer aparecer?</h3>
+      <div class="name-row">
+        <button type="button" id="color-swatch" class="swatch" title="Trocar cor"></button>
+        <input id="name-input" maxlength="24" placeholder="Seu nome" required />
+      </div>
+      <div class="dialog-actions">
+        <a href="/" class="btn btn-ghost" data-link>Voltar</a>
+        <button class="btn btn-primary" value="ok">Entrar na sala</button>
+      </div>
+    </form>
+  </dialog>
+
+  <dialog id="palette" class="dialog palette">
+    <input id="palette-input" placeholder="Digite um comando…" autocomplete="off" />
+    <ul id="palette-list"></ul>
+  </dialog>
+
+  <div id="popover" class="popover" hidden></div>
+  <div id="toasts" class="toasts" aria-live="polite"></div>
+
+  <script type="module" src="/js/app.js"></script>
+</body>
+</html>
