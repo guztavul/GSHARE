@@ -1,221 +1,137 @@
 // GSHARE no Cloudflare Workers.
-// - Arquivos de public/ servidos pelo binding ASSETS.
-// - Cada sala é um Durable Object (Room) que faz a sinalização WebRTC,
-//   chat e eventos efêmeros via WebSocket (API de hibernação).
+// - Arquivos de public/ servidos pelo binding ASSETS (cabeçalhos em public/_headers).
+// - Cada sala é um Durable Object (Room) com WebSocket em hibernação.
+// - Regras da sala (anfitrião, permissões, limites) ficam em src/room-core.js.
 
 import { DurableObject } from 'cloudflare:workers';
+import { RoomCore, ROOM_RE, cloudflareTurn, parseIce, originAllowed } from './src/room-core.js';
 
-const ROOM_RE = /^[a-z0-9][a-z0-9-]{2,31}$/;
-const MAX_MSG_BYTES = 64 * 1024;
-const CHAT_HISTORY = 60;
 const DEFAULT_ICE = [
+  { urls: 'stun:stun.cloudflare.com:3478' },
   { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
 ];
 
-function iceServers(env) {
-  if (!env.ICE_SERVERS) return DEFAULT_ICE;
-  try {
-    const parsed = typeof env.ICE_SERVERS === 'string' ? JSON.parse(env.ICE_SERVERS) : env.ICE_SERVERS;
-    if (Array.isArray(parsed)) return parsed;
-  } catch { /* usa padrão */ }
-  return DEFAULT_ICE;
+const json = (data, status = 200) => Response.json(data, { status, headers: { 'Cache-Control': 'no-store' } });
+
+/** Limite por IP via binding de rate limiting (se configurado). */
+async function limited(env, key) {
+  if (!env.LIMITER) return false;
+  try { return !(await env.LIMITER.limit({ key })).success; } catch { return false; }
 }
-const maxPeers = (env) => Number(env.MAX_PEERS) || 30;
 
 export default {
   async fetch(request, env) {
     const url = new URL(request.url);
-
-    if (url.pathname === '/config.json') {
-      return Response.json(
-        { iceServers: iceServers(env), maxPeers: maxPeers(env) },
-        { headers: { 'Cache-Control': 'no-store' } },
-      );
-    }
+    const ip = request.headers.get('CF-Connecting-IP') || 'local';
 
     if (url.pathname === '/health') return new Response('ok');
 
-    // Prévia da sala (para a tela inicial): existe? quantas pessoas? quem transmite?
+    if (url.pathname === '/config.json') {
+      // Só STUN aqui. Credenciais TURN vão apenas para quem entrou numa sala.
+      return json({ iceServers: parseIce(env.ICE_SERVERS, DEFAULT_ICE).filter((s) => !s.credential), turn: !!env.TURN_KEY_ID });
+    }
+
     if (url.pathname === '/api/room') {
+      if (await limited(env, `api:${ip}`)) return json({ error: 'rate-limited' }, 429);
       const code = (url.searchParams.get('code') || '').toLowerCase();
-      if (!ROOM_RE.test(code)) return Response.json({ code, active: false, peers: 0, presenter: null });
+      if (!ROOM_RE.test(code)) return json({ code, active: false, peers: 0 });
       const stub = env.ROOMS.get(env.ROOMS.idFromName(code));
       const info = await stub.fetch(new Request(`https://room/info?room=${code}`)).then((r) => r.json());
-      return Response.json({ code, ...info }, { headers: { 'Cache-Control': 'no-store' } });
+      return json({ code, ...info });
     }
 
     if (url.pathname === '/ws') {
-      if (request.headers.get('Upgrade') !== 'websocket') {
-        return new Response('Expected WebSocket', { status: 426 });
+      if (request.headers.get('Upgrade') !== 'websocket') return new Response('Expected WebSocket', { status: 426 });
+      if (!originAllowed(request.headers.get('Origin'), url.host, env.ALLOWED_ORIGINS || '')) {
+        return new Response('Forbidden origin', { status: 403 });
       }
+      if (await limited(env, `ws:${ip}`)) return new Response('Too many requests', { status: 429 });
       const room = (url.searchParams.get('room') || '').toLowerCase();
       if (!ROOM_RE.test(room)) return new Response('Bad room', { status: 400 });
       const stub = env.ROOMS.get(env.ROOMS.idFromName(room));
       return stub.fetch(request);
     }
 
+    if (url.pathname.startsWith('/api/')) return json({ error: 'not-found' }, 404);
     return env.ASSETS.fetch(request);
   },
 };
-
-const clean = (s, max) => String(s ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, max);
-const isColor = (c) => typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c);
-const publicPeer = (a) => ({ id: a.id, name: a.name, color: a.color });
 
 export class Room extends DurableObject {
   constructor(ctx, env) {
     super(ctx, env);
     this.env = env;
-    // Responde "ping" sem acordar o objeto (mantém a conexão viva).
+    this.rl = new WeakMap();
+    this.iceCache = null;
     this.ctx.setWebSocketAutoResponse(new WebSocketRequestResponsePair('ping', 'pong'));
+
+    const self = this;
+    this.core = new RoomCore({
+      get room() { return self.code; },
+      maxPeers: Number(env.MAX_PEERS) || 30,
+      peers: () => this.ctx.getWebSockets().map((ws) => this.wrap(ws)),
+      send: (p, msg) => { try { p.ws.send(JSON.stringify(msg)); } catch { /* fechado */ } },
+      save: (p) => { try { p.ws.serializeAttachment(p.data); } catch { /* fechado */ } },
+      close: (p, code, reason) => { try { p.ws.close(code, reason); } catch { /* já fechado */ } },
+      load: () => this.ctx.storage.get('state'),
+      store: (st) => this.ctx.storage.put('state', st),
+      clear: () => this.ctx.storage.deleteAll(),
+      ice: () => this.ice(),
+    });
+  }
+
+  get code() {
+    if (!this._code) {
+      for (const ws of this.ctx.getWebSockets()) {
+        try { const a = ws.deserializeAttachment(); if (a?.room) { this._code = a.room; break; } } catch { /* noop */ }
+      }
+    }
+    return this._code;
+  }
+
+  wrap(ws) {
+    let data = {};
+    try { data = ws.deserializeAttachment() || {}; } catch { /* noop */ }
+    if (!this.rl.has(ws)) this.rl.set(ws, {});
+    return { ws, data, rl: this.rl.get(ws) };
+  }
+
+  async ice() {
+    const base = parseIce(this.env.ICE_SERVERS, DEFAULT_ICE);
+    if (!this.env.TURN_KEY_ID || !this.env.TURN_KEY_API_TOKEN) return base;
+    if (this.iceCache && this.iceCache.exp > Date.now()) return this.iceCache.list;
+    try {
+      const list = await cloudflareTurn(this.env.TURN_KEY_ID, this.env.TURN_KEY_API_TOKEN);
+      this.iceCache = { list, exp: Date.now() + 60 * 60 * 1000 };
+      return list;
+    } catch (err) {
+      console.error('turn', err);
+      return base;
+    }
   }
 
   async fetch(request) {
     const url = new URL(request.url);
-    if (url.pathname === '/info') {
-      const peers = this.peers();
-      const presenterId = (await this.ctx.storage.get('presenter')) || null;
-      const presenter = peers.find((p) => p.a.id === presenterId)?.a.name ?? null;
-      return Response.json({ active: peers.length > 0, peers: peers.length, presenter });
-    }
-    const room = url.searchParams.get('room').toLowerCase();
+    if (url.pathname === '/info') return Response.json(await this.core.info());
+
+    const room = (url.searchParams.get('room') || '').toLowerCase();
+    this._code = room;
     const { 0: client, 1: server } = new WebSocketPair();
     this.ctx.acceptWebSocket(server);
     server.serializeAttachment({ room });
     return new Response(null, { status: 101, webSocket: client });
   }
 
-  /** Participantes que já entraram (têm id). */
-  peers() {
-    const out = [];
-    for (const ws of this.ctx.getWebSockets()) {
-      let a = null;
-      try { a = ws.deserializeAttachment(); } catch { /* fechado */ }
-      if (a?.id) out.push({ ws, a });
-    }
-    return out;
-  }
-
-  send(ws, msg) {
-    try { ws.send(JSON.stringify(msg)); } catch { /* fechado */ }
-  }
-
-  broadcast(msg, exceptId = null) {
-    const data = JSON.stringify(msg);
-    for (const p of this.peers()) {
-      if (p.a.id === exceptId) continue;
-      try { p.ws.send(data); } catch { /* fechado */ }
-    }
-  }
-
   async webSocketMessage(ws, raw) {
-    if (typeof raw !== 'string' || raw.length > MAX_MSG_BYTES) return;
-    let msg;
-    try { msg = JSON.parse(raw); } catch { return; }
-    if (!msg || typeof msg.t !== 'string') return;
-
-    const me = ws.deserializeAttachment() || {};
-
-    if (msg.t === 'join') {
-      if (me.id) return;
-      if (this.peers().length >= maxPeers(this.env)) {
-        this.send(ws, { t: 'error', code: 'room-full' });
-        return;
-      }
-      const peer = {
-        room: me.room,
-        id: crypto.randomUUID().slice(0, 8),
-        name: clean(msg.name, 24) || 'Anônimo',
-        color: isColor(msg.color) ? msg.color : '#c8ff3d',
-      };
-      ws.serializeAttachment(peer);
-      const presenter = (await this.ctx.storage.get('presenter')) || null;
-      const chat = (await this.ctx.storage.get('chat')) || [];
-      this.send(ws, {
-        t: 'welcome',
-        id: peer.id,
-        room: peer.room,
-        peers: this.peers().filter((p) => p.a.id !== peer.id).map((p) => publicPeer(p.a)),
-        presenter,
-        chat,
-      });
-      this.broadcast({ t: 'peer-joined', peer: publicPeer(peer) }, peer.id);
-      return;
-    }
-
-    if (!me.id) return;
-
-    switch (msg.t) {
-      case 'signal': {
-        const target = this.peers().find((p) => p.a.id === msg.to);
-        if (target) this.send(target.ws, { t: 'signal', from: me.id, data: msg.data });
-        break;
-      }
-      case 'present': {
-        await this.ctx.storage.put('presenter', me.id);
-        this.broadcast({ t: 'presenter', id: me.id });
-        break;
-      }
-      case 'unpresent': {
-        if ((await this.ctx.storage.get('presenter')) === me.id) {
-          await this.ctx.storage.delete('presenter');
-          this.broadcast({ t: 'presenter', id: null });
-        }
-        break;
-      }
-      case 'chat': {
-        const text = clean(msg.text, 600);
-        if (!text) break;
-        const entry = { t: 'chat', from: me.id, name: me.name, color: me.color, text, ts: Date.now() };
-        const chat = (await this.ctx.storage.get('chat')) || [];
-        chat.push(entry);
-        if (chat.length > CHAT_HISTORY) chat.splice(0, chat.length - CHAT_HISTORY);
-        await this.ctx.storage.put('chat', chat);
-        this.broadcast(entry);
-        break;
-      }
-      case 'rename': {
-        me.name = clean(msg.name, 24) || me.name;
-        if (isColor(msg.color)) me.color = msg.color;
-        ws.serializeAttachment(me);
-        this.broadcast({ t: 'peer-updated', peer: publicPeer(me) });
-        break;
-      }
-      case 'pointer':
-      case 'draw':
-      case 'clear':
-      case 'react':
-      case 'typing':
-        this.broadcast({ ...msg, from: me.id }, me.id);
-        break;
-      default:
-        break;
-    }
+    await this.core.onMessage(this.wrap(ws), raw);
   }
 
   async webSocketClose(ws, code) {
-    await this.leave(ws);
-    try { ws.close(code === 1005 ? 1000 : code, 'bye'); } catch { /* já fechado */ }
+    await this.core.onClose(this.wrap(ws));
+    try { ws.close(code === 1005 || code === 1006 ? 1000 : code, 'bye'); } catch { /* já fechado */ }
   }
 
   async webSocketError(ws) {
-    await this.leave(ws);
-  }
-
-  async leave(ws) {
-    let me = null;
-    try { me = ws.deserializeAttachment(); } catch { /* noop */ }
-    if (!me?.id) return;
-    try { ws.serializeAttachment({ room: me.room }); } catch { /* fechado */ }
-
-    if ((await this.ctx.storage.get('presenter')) === me.id) {
-      await this.ctx.storage.delete('presenter');
-      this.broadcast({ t: 'presenter', id: null }, me.id);
-    }
-    this.broadcast({ t: 'peer-left', id: me.id }, me.id);
-
-    // Sala vazia: apaga histórico.
-    if (!this.peers().some((p) => p.a.id !== me.id)) await this.ctx.storage.deleteAll();
+    await this.core.onClose(this.wrap(ws));
   }
 }

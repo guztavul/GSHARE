@@ -15,9 +15,44 @@ Compartilhamento de tela P2P, minimalista e interativo. Sem cadastro: crie uma s
 - **Gravação local** (WebM) e **captura de imagem** (PNG) — incluindo as anotações.
 - **Picture-in-picture**, tela cheia, estatísticas ao vivo (resolução, fps, bitrate, latência).
 - **Convite instantâneo** — código curto (ex.: `K7M-2QX`), QR code, link copiado ao criar, WhatsApp e compartilhamento nativo.
-- **Prévia da sala** na tela inicial: veja se está ativa e quem transmite antes de entrar. Salas recentes com um clique.
+- **Prévia da sala** na tela inicial: veja se está ativa, ao vivo ou trancada antes de entrar. Salas recentes com um clique.
 - **Paleta de comandos** `Ctrl/⌘ + K` e atalhos de teclado.
-- Qualquer participante pode assumir a transmissão.
+- O anfitrião decide quem pode transmitir; participantes pedem com um clique.
+
+## Segurança
+
+**Anfitrião.** Quem cria a sala vira anfitrião (a chave fica só no navegador dele; se a conexão cair, ele volta como anfitrião). Se sair, o cargo passa para quem está há mais tempo. O anfitrião controla tudo pelo escudo na barra (tecla `K`):
+
+- **Sala de espera**: cada entrada precisa ser aceita.
+- **Trancar sala**: ninguém novo entra.
+- **Quem transmite**: só o anfitrião (padrão) ou todos. Participantes pedem para transmitir e o anfitrião permite ou recusa.
+- **Tinta/ponteiro, reações e chat** dos participantes: ligar/desligar.
+- **Remover participante** e **liberar/revogar transmissão** (aba Pessoas); **encerrar a transmissão atual** (escudo).
+
+As regras são aplicadas **no servidor** (`src/room-core.js`), não só na interface. Tranca e sala de espera sobrevivem a deploys e quedas (5 min de tolerância).
+
+**Proteções do servidor.**
+- Limite por conexão (mensagens, chat, reações); abuso contínuo derruba a conexão.
+- Limite por IP: 30/min em `/api/room` e em novas conexões `/ws` (binding `LIMITER` no Cloudflare).
+- WebSocket só aceita o próprio domínio (cabeçalho `Origin`); outros via `ALLOWED_ORIGINS`.
+- Sinalização WebRTC só entre o apresentador e os demais; dados de tinta/ponteiro validados.
+- A prévia da sala não expõe nomes.
+- Cabeçalhos: CSP restrita (só scripts do próprio site), HSTS, `frame-ancestors 'none'`, `X-Frame-Options`, COOP e `Permissions-Policy`.
+
+**Privacidade.**
+- Mídia sempre criptografada entre os navegadores (DTLS-SRTP).
+- **Aviso de gravação**: quando alguém grava pelo GSHARE, todos veem "Fulano está gravando". O aviso não impede gravação por outros programas.
+- **Ocultar meu IP**: com TURN configurado, a conexão passa pelo relay e os outros não veem seu IP.
+- **Código de verificação**: 4 emojis derivados das chaves DTLS dos dois lados. Compare por voz: iguais = ninguém (nem o servidor) interceptou a mídia.
+
+**TURN do Cloudflare (opcional).** Crie uma chave em *Realtime → TURN* no painel e configure os secrets (o comando pede o valor):
+
+```bash
+npx wrangler secret put TURN_KEY_ID
+npx wrangler secret put TURN_KEY_API_TOKEN
+```
+
+As credenciais são temporárias (4 h) e entregues só a quem entrou numa sala, nunca em `/config.json`.
 
 ## Atalhos
 
@@ -32,6 +67,7 @@ Compartilhamento de tela P2P, minimalista e interativo. Sem cadastro: crie uma s
 | `T` | Capturar imagem |
 | `F` | Tela cheia |
 | `I` | Convidar (código, link, QR) |
+| `K` | Segurança da sala |
 | `L` | Copiar link |
 | `1`–`8` | Reações |
 | `Ctrl/⌘ + K` ou `?` | Paleta de comandos |
@@ -57,6 +93,9 @@ Modo desenvolvimento (reinicia ao salvar): `npm run dev`.
 |---|---|---|
 | `PORT` | `3000` | Porta HTTP |
 | `MAX_PEERS` | `30` | Máximo de pessoas por sala |
+| `ALLOWED_ORIGINS` | — | Outras origens aceitas no WebSocket, separadas por vírgula |
+| `TURN_KEY_ID` / `TURN_KEY_API_TOKEN` | — | TURN do Cloudflare Realtime (credenciais efêmeras) |
+| `TRUST_PROXY` | — | `1` para usar `X-Forwarded-For`/`CF-Connecting-IP` no limite por IP (Node atrás de proxy) |
 | `ICE_SERVERS` | STUN do Google | JSON com servidores ICE, ex.: `[{"urls":"stun:stun.l.google.com:19302"},{"urls":"turn:turn.exemplo.com:3478","username":"u","credential":"p"}]` |
 
 Em redes corporativas ou NAT simétrico, a conexão P2P pode falhar sem um servidor **TURN** (ex.: [coturn](https://github.com/coturn/coturn) ou um serviço gerenciado). Configure-o em `ICE_SERVERS`.
@@ -98,6 +137,7 @@ docker run -p 3000:3000 gshare
 ```
 worker.js          Cloudflare Worker + Durable Object Room (sinalização por sala)
 wrangler.toml      configuração do Cloudflare
+src/room-core.js   regras da sala (anfitrião, permissões, limites) — usado pelo Worker e pelo Node
 server.js          alternativa Node: HTTP estático + WebSocket (/ws)
 public/
   index.html       SPA (landing + sala)

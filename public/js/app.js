@@ -13,6 +13,12 @@ const ADJ = ['Veloz', 'Curiosa', 'Sábia', 'Neon', 'Zen', 'Ágil', 'Calma', 'Lun
 const EMOJIS = ['👍', '❤️', '😂', '🔥', '👏', '🤯', '👀', '🎉'];
 const ROOM_RE = /^[a-z0-9][a-z0-9-]{2,31}$/;
 const CAN_SHARE = !!navigator.mediaDevices?.getDisplayMedia;
+const DEFAULT_SETTINGS = { lobby: false, locked: false, present: 'host', ink: true, reactions: true, chat: true };
+// Emojis do código de verificação (SAS). Mesma lista em todos os clientes.
+const SAS = ['🐶', '🐱', '🦊', '🐻', '🐼', '🐨', '🐯', '🦁', '🐮', '🐷', '🐸', '🐵', '🐔', '🐧', '🦉', '🦄',
+  '🐝', '🦋', '🐌', '🐞', '🐢', '🐙', '🦀', '🐬', '🐳', '🌵', '🌲', '🌴', '🍀', '🍁', '🍄', '🌻',
+  '🌙', '⭐', '🔥', '🌈', '⛄', '🍎', '🍋', '🍉', '🍇', '🍓', '🍒', '🍍', '🥕', '🌽', '🍩', '🍪',
+  '🎂', '🍿', '⚽', '🏀', '🎲', '🎸', '🎺', '🚀', '🚲', '⚓', '🔑', '🎈', '🎁', '💎', '🧲', '🧩'];
 
 const QUALITY = {
   auto: { label: 'Automático', sub: 'adaptativo', hint: '', c: { frameRate: 30 }, br: null },
@@ -28,7 +34,7 @@ const QUALITY = {
 const state = {
   config: { iceServers: [{ urls: 'stun:stun.l.google.com:19302' }] },
   room: null,
-  me: { id: null, name: '', color: COLORS[0] },
+  me: { id: null, name: '', color: COLORS[0], host: false, canPresent: false },
   peers: new Map(),         // id -> {id,name,color}
   presenter: null,          // id do apresentador
   pcs: new Map(),           // peerId -> RTCPeerConnection
@@ -46,7 +52,22 @@ const state = {
   recorder: null,
   recStart: 0,
   stats: { last: new Map() },
+  settings: { ...DEFAULT_SETTINGS },
+  waiting: false,
+  knocks: new Map(),        // pedidos de entrada (anfitrião)
+  presentReqs: new Map(),   // pedidos para transmitir (anfitrião)
+  recordingIds: new Set(),
+  sas: new Map(),           // peerId -> emojis de verificação
+  relay: localStorage.getItem('gshare:relay') === '1',
+  turn: false,
 };
+
+const hostKeyName = () => 'gshare:host:' + state.room;
+const hasTurn = (list) => (list || []).some((s) => [].concat(s.urls).some((u) => /^turns?:/i.test(u)));
+const canPresentNow = () => state.me.host || state.me.canPresent || state.settings.present === 'all';
+const inkAllowed = () => state.me.host || state.settings.ink;
+const reactAllowed = () => state.me.host || state.settings.reactions;
+const chatAllowed = () => state.me.host || state.settings.chat;
 
 const el = {
   landing: $('#landing'), room: $('#room'), stage: $('#stage'), video: $('#video'),
@@ -147,12 +168,11 @@ function describeRoom(info, target) {
   }
   const n = info.peers === 1 ? '1 pessoa' : info.peers + ' pessoas';
   target.classList.add('active');
-  if (info.presenter) {
-    target.classList.add('live');
-    target.innerHTML = '<span class="pdot"></span>Ao vivo · ' + esc(info.presenter) + ' transmitindo · ' + n;
-  } else {
-    target.innerHTML = '<span class="pdot"></span>Sala ativa · ' + n + ' aqui';
-  }
+  if (info.live) target.classList.add('live');
+  const parts = [info.live ? 'Ao vivo' : 'Sala ativa', n];
+  if (info.locked) parts.push('trancada pelo anfitrião');
+  else if (info.lobby) parts.push('entrada com aprovação');
+  target.innerHTML = '<span class="pdot"></span>' + esc(parts.join(' · '));
 }
 
 function toast(text, color = 'var(--accent)', ms = 2600) {
@@ -308,7 +328,7 @@ function connect() {
   let keepalive = 0;
   ws.onopen = () => {
     state.wsRetry = 0;
-    ws.send(JSON.stringify({ t: 'join', room: state.room, name: state.me.name, color: state.me.color }));
+    ws.send(JSON.stringify({ t: 'join', room: state.room, name: state.me.name, color: state.me.color, key: localStorage.getItem(hostKeyName()) || undefined }));
     // Mantém proxies/CDN sem derrubar a conexão ociosa.
     keepalive = setInterval(() => { if (ws.readyState === 1) ws.send('ping'); }, 25_000);
   };
@@ -328,7 +348,17 @@ function handle(m) {
   switch (m.t) {
     case 'welcome': {
       const wasPresenting = !!state.localStream;
+      const wasHost = state.me.host;
       state.me.id = m.id;
+      state.waiting = false;
+      state.me.host = !!m.you?.host;
+      state.me.canPresent = !!m.you?.canPresent;
+      if (m.hostKey) localStorage.setItem(hostKeyName(), m.hostKey);
+      state.settings = { ...DEFAULT_SETTINGS, ...m.settings };
+      if (Array.isArray(m.iceServers) && m.iceServers.length) { state.config.iceServers = m.iceServers; state.turn = hasTurn(m.iceServers); }
+      state.recordingIds = new Set(m.recording || []);
+      renderRecNotice();
+      if (state.me.host && !wasHost && m.peers.length) toast('Você é o anfitrião desta sala', state.me.color);
       state.peers = new Map(m.peers.map((p) => [p.id, p]));
       state.presenter = m.presenter;
       el.chatList.innerHTML = '';
@@ -340,10 +370,53 @@ function handle(m) {
       renderAll();
       break;
     }
-    case 'error':
-      toast(m.code === 'room-full' ? 'Sala cheia' : 'Sala inválida', 'var(--danger)', 4000);
+    case 'error': {
+      if (m.code === 'not-allowed') {
+        stopShare(false);
+        toast('O anfitrião precisa liberar sua transmissão', 'var(--danger)', 4000);
+        break;
+      }
+      const msgs = {
+        'room-full': 'Sala cheia', locked: 'Sala trancada pelo anfitrião', denied: 'O anfitrião recusou sua entrada',
+        kicked: 'Você foi removido da sala', ended: 'A sala foi encerrada', flood: 'Desconectado por excesso de mensagens',
+      };
+      state.leaving = true;
+      toast(msgs[m.code] || 'Não foi possível entrar na sala', 'var(--danger)', 5000);
       navigate('/');
       break;
+    }
+    case 'waiting':
+      state.waiting = true;
+      renderAll();
+      break;
+    case 'knock':
+      state.knocks.set(m.peer.id, m.peer);
+      renderRequests();
+      break;
+    case 'knock-done':
+      state.knocks.delete(m.id);
+      renderRequests();
+      break;
+    case 'present-request':
+      state.presentReqs.set(m.peer.id, m.peer);
+      renderRequests();
+      break;
+    case 'grant':
+      state.me.canPresent = !!m.allow;
+      toast(m.allow ? 'O anfitrião liberou sua transmissão — aperte S' : 'O anfitrião revogou sua transmissão', m.allow ? 'var(--accent)' : 'var(--danger)', 4000);
+      renderAll();
+      break;
+    case 'settings': onSettings(m.settings, m.by); break;
+    case 'host-key':
+      localStorage.setItem(hostKeyName(), m.key);
+      break;
+    case 'recording': {
+      if (m.on) state.recordingIds.add(m.id); else state.recordingIds.delete(m.id);
+      const p = state.peers.get(m.id);
+      if (p && m.on) { toast(p.name + ' começou a gravar', 'var(--danger)', 4000); sysChat(p.name + ' começou a gravar'); }
+      renderRecNotice();
+      break;
+    }
     case 'peer-joined':
       state.peers.set(m.peer.id, m.peer);
       toast(`${m.peer.name} entrou`, m.peer.color);
@@ -354,6 +427,10 @@ function handle(m) {
     case 'peer-left': {
       const p = state.peers.get(m.id);
       state.peers.delete(m.id);
+      state.presentReqs.delete(m.id);
+      state.recordingIds.delete(m.id);
+      renderRequests();
+      renderRecNotice();
       closePc(m.id);
       overlay.removePeer(m.id);
       if (p) { toast(`${p.name} saiu`, p.color); sysChat(`${p.name} saiu`); }
@@ -361,8 +438,17 @@ function handle(m) {
       break;
     }
     case 'peer-updated':
-      state.peers.set(m.peer.id, m.peer);
+      if (m.peer.id === state.me.id) {
+        const becameHost = m.peer.host && !state.me.host;
+        state.me.host = m.peer.host;
+        state.me.canPresent = m.peer.canPresent;
+        if (becameHost) toast('Você agora é o anfitrião da sala', state.me.color, 4000);
+      } else {
+        state.peers.set(m.peer.id, m.peer);
+        if (!m.peer.canPresent) state.presentReqs.delete(m.peer.id);
+      }
       renderAll();
+      renderRequests();
       break;
     case 'presenter': onPresenter(m.id); break;
     case 'signal': onSignal(m.from, m.data); break;
@@ -375,13 +461,35 @@ function handle(m) {
   }
 }
 
+function onSettings(next, by) {
+  const prev = state.settings;
+  state.settings = { ...DEFAULT_SETTINGS, ...next };
+  const s = state.settings;
+  if (by !== state.me.id) {
+    const changes = [];
+    if (s.locked !== prev.locked) changes.push(s.locked ? 'Sala trancada' : 'Sala destrancada');
+    if (s.lobby !== prev.lobby) changes.push(s.lobby ? 'Sala de espera ligada' : 'Sala de espera desligada');
+    if (s.present !== prev.present) changes.push(s.present === 'all' ? 'Todos podem transmitir' : 'Só o anfitrião transmite');
+    if (s.ink !== prev.ink) changes.push(s.ink ? 'Tinta liberada' : 'Tinta desativada pelo anfitrião');
+    if (s.reactions !== prev.reactions) changes.push(s.reactions ? 'Reações liberadas' : 'Reações desativadas');
+    if (s.chat !== prev.chat) changes.push(s.chat ? 'Chat liberado' : 'Chat desativado pelo anfitrião');
+    if (changes.length) { toast(changes.join(' · '), 'var(--muted)', 3500); sysChat(changes.join(' · ')); }
+  }
+  if (!inkAllowed() && overlay.getTool() !== 'none') overlay.setTool('none');
+  renderAll();
+  if (!el.popover.hidden && el.popover.classList.contains('sec')) el.popover.innerHTML = securityMenu();
+}
+
 // ---------------------------------------------------------------------------
 // WebRTC
 // ---------------------------------------------------------------------------
 const amPresenter = () => state.presenter && state.presenter === state.me.id;
 
 function newPc(pid) {
-  const pc = new RTCPeerConnection({ iceServers: state.config.iceServers });
+  const pc = new RTCPeerConnection({
+    iceServers: state.config.iceServers,
+    iceTransportPolicy: state.relay && state.turn ? 'relay' : 'all',
+  });
   state.pcs.set(pid, pc);
   pc.onicecandidate = (e) => { if (e.candidate) wsSend({ t: 'signal', to: pid, data: { candidate: e.candidate } }); };
   pc.onconnectionstatechange = () => {
@@ -390,6 +498,9 @@ function newPc(pid) {
         if (!pc._retried) { connectTo(pid, true); }
         else toast(`Não foi possível conectar com ${state.peers.get(pid)?.name} (rede restrita — configure um TURN)`, 'var(--danger)', 5000);
       }
+    }
+    if (pc.connectionState === 'connected') {
+      sasFor(pc).then((s) => { if (s && state.pcs.get(pid) === pc) { state.sas.set(pid, s); renderPeople(); renderVerify(); } });
     }
     if (pid === state.presenter) renderStage();
   };
@@ -458,6 +569,7 @@ function closePc(pid) {
   state.pcs.delete(pid);
   state.pendingIce.delete(pid);
   state.stats.last.delete(pid);
+  if (state.sas.delete(pid)) renderVerify();
 }
 function closeAllPcs() { for (const id of [...state.pcs.keys()]) closePc(id); }
 
@@ -480,6 +592,24 @@ function onPresenter(id) {
   renderAll();
 }
 
+// Código de verificação: hash das impressões digitais DTLS dos dois lados.
+// Se o servidor interceptasse a conexão, cada lado veria emojis diferentes.
+async function sasFor(pc) {
+  const fp = (d) => ((d?.sdp || '').match(/a=fingerprint:\S+ ([0-9A-F:]+)/i) || [])[1];
+  const a = fp(pc.localDescription), b = fp(pc.remoteDescription);
+  if (!a || !b || !crypto.subtle) return null;
+  const data = new TextEncoder().encode([a.toUpperCase(), b.toUpperCase()].sort().join('|'));
+  const hash = new Uint8Array(await crypto.subtle.digest('SHA-256', data));
+  return [0, 1, 2, 3].map((i) => SAS[hash[i] % SAS.length]).join(' ');
+}
+function renderVerify() {
+  const v = $('#verify');
+  const s = !state.localStream && state.presenter ? state.sas.get(state.presenter) : null;
+  v.hidden = !s;
+  if (s) v.textContent = '🔒 ' + s;
+}
+$('#verify').addEventListener('click', () => toast('Compare estes emojis com o apresentador por voz ou outro app. Iguais = conexão direta, sem interceptação.', 'var(--accent)', 6000));
+
 // ---------------------------------------------------------------------------
 // Compartilhamento
 // ---------------------------------------------------------------------------
@@ -497,6 +627,11 @@ async function getScreen() {
 async function startShare() {
   if (!CAN_SHARE) { toast('Seu navegador não suporta compartilhar tela', 'var(--danger)'); return; }
   if (state.localStream) return;
+  if (!canPresentNow()) {
+    wsSend({ t: 'request-present' });
+    toast('Pedido enviado ao anfitrião', state.me.color);
+    return;
+  }
   let stream;
   try { stream = await getScreen(); }
   catch (err) { if (err.name !== 'NotAllowedError') toast('Falha ao capturar a tela', 'var(--danger)'); return; }
@@ -602,6 +737,7 @@ el.video.addEventListener('resize', () => renderStage());
 // Ferramentas: reações, gravação, captura, PiP, tela cheia
 // ---------------------------------------------------------------------------
 function react(emoji) {
+  if (!reactAllowed()) { toast('Reações desativadas pelo anfitrião', 'var(--muted)'); return; }
   wsSend({ t: 'react', emoji });
   spawnReaction(emoji, state.me);
 }
@@ -647,6 +783,7 @@ function snapshot() {
 function startRecording() {
   if (!el.video.classList.contains('on')) { toast('Nada para gravar ainda', 'var(--danger)'); return; }
   if (!window.MediaRecorder) { toast('Gravação não suportada neste navegador', 'var(--danger)'); return; }
+  const roomName = state.room;
   const comp = makeCompositor();
   let raf = 0;
   const tick = () => { comp.draw(); raf = requestAnimationFrame(tick); };
@@ -663,7 +800,7 @@ function startRecording() {
     cancelAnimationFrame(raf);
     clearInterval(rec._timer);
     const type = rec.mimeType || 'video/webm';
-    download(new Blob(chunks, { type }), `gshare-${state.room}-${Date.now()}.${type.includes('mp4') ? 'mp4' : 'webm'}`);
+    download(new Blob(chunks, { type }), `gshare-${roomName}-${Date.now()}.${type.includes('mp4') ? 'mp4' : 'webm'}`);
     $('#rec-badge').hidden = true;
     toast('Gravação salva', state.me.color);
   };
@@ -673,15 +810,24 @@ function startRecording() {
   $('#rec-badge').hidden = false;
   $('#rec-time').textContent = '00:00';
   rec._timer = setInterval(() => { $('#rec-time').textContent = fmtTime(Date.now() - state.recStart); }, 500);
-  toast('Gravando (inclui anotações)', 'var(--danger)');
+  toast('Gravando (inclui anotações) — a sala foi avisada', 'var(--danger)');
+  wsSend({ t: 'recording', on: true });
   renderDock();
 }
 function stopRecording() {
+  if (state.recorder) wsSend({ t: 'recording', on: false });
   state.recorder?.stop();
   state.recorder = null;
   renderDock();
 }
 const toggleRecording = () => (state.recorder ? stopRecording() : startRecording());
+
+function renderRecNotice() {
+  const names = [...state.recordingIds].filter((id) => id !== state.me.id).map((id) => state.peers.get(id)?.name).filter(Boolean);
+  const n = $('#rec-notice');
+  n.hidden = !names.length;
+  n.textContent = names.length === 1 ? names[0] + ' está gravando' : names.length + ' pessoas gravando';
+}
 
 async function togglePip() {
   try {
@@ -695,12 +841,14 @@ function toggleFullscreen() {
 }
 
 function setTool(t) {
+  if (!inkAllowed()) { toast('Tinta e ponteiro desativados pelo anfitrião', 'var(--muted)'); return; }
   const next = overlay.getTool() === t ? 'none' : t;
   overlay.setTool(next);
   if (next === 'none') wsSend({ t: 'pointer', x: null });
   renderDock();
 }
 function clearInk() {
+  if (!inkAllowed()) return;
   overlay.clear();
   wsSend({ t: 'clear' });
 }
@@ -727,6 +875,17 @@ function leaveRoom() {
   state.presenter = null;
   state.peers.clear();
   state.me.id = null;
+  state.me.host = false;
+  state.me.canPresent = false;
+  state.settings = { ...DEFAULT_SETTINGS };
+  state.waiting = false;
+  state.knocks.clear();
+  state.presentReqs.clear();
+  state.recordingIds.clear();
+  state.sas.clear();
+  renderRequests();
+  renderRecNotice();
+  renderVerify();
   overlay?.clear();
   overlay?.setTool('none');
   setPanel(false);
@@ -795,7 +954,7 @@ el.chatInput.addEventListener('input', () => {
 $('#chat-form').addEventListener('submit', (e) => {
   e.preventDefault();
   const text = el.chatInput.value.trim();
-  if (!text) return;
+  if (!text || !chatAllowed()) return;
   wsSend({ t: 'chat', text });
   el.chatInput.value = '';
   lastTypingSent = 0;
@@ -860,11 +1019,22 @@ function renderStage() {
   const hasVideo = el.video.classList.contains('on');
   el.empty.hidden = presenting || hasVideo;
   const p = state.presenter && state.peers.get(state.presenter);
-  $('#connecting').hidden = !p;
-  $('#invite-card').hidden = !!p;
-  if (p) $('#connecting-title').textContent = 'Conectando à tela de ' + p.name + '…';
-  else if (!el.empty.hidden && state.room) renderInvite($('#invite-card'), true);
+  const busy = !!p || state.waiting;
+  $('#connecting').hidden = !busy;
+  $('#invite-card').hidden = busy;
+  if (state.waiting) {
+    el.empty.hidden = false;
+    $('#connecting-title').textContent = 'Aguardando o anfitrião…';
+    $('#connecting-sub').textContent = 'Esta sala tem sala de espera. Avisamos que você chegou.';
+  } else if (p) {
+    $('#connecting-title').textContent = 'Conectando à tela de ' + p.name + '…';
+    $('#connecting-sub').textContent = 'Isso costuma levar um segundo.';
+  } else if (!el.empty.hidden && state.room) renderInvite($('#invite-card'), true);
   document.title = (live ? '● ' : '') + fmtCode(state.room || '') + ' · GSHARE';
+  const chatOk = chatAllowed() && !!state.me.id;
+  el.chatInput.disabled = !chatOk;
+  el.chatInput.placeholder = state.me.id && !chatAllowed() ? 'Chat desativado pelo anfitrião' : 'Mensagem…';
+  renderVerify();
 }
 
 // ---------------------------------------------------------------------------
@@ -879,7 +1049,7 @@ function qrFor(url) {
 function renderInvite(target, inStage) {
   const url = roomUrl();
   const others = state.peers.size;
-  const key = [state.room, others, inStage, !!state.me.id].join('|');
+  const key = [state.room, others, inStage, !!state.me.id, canPresentNow()].join('|');
   if (target._key === key) return;
   target._key = key;
   const eyebrow = !state.me.id ? '// conectando…'
@@ -902,7 +1072,7 @@ function renderInvite(target, inStage) {
       '<div class="link-box"><span class="mono">' + esc(url.replace(/^https?:\/\//, '')) + '</span>' +
         '<button type="button" class="btn btn-ghost" data-copy="link">' + icons.copy + ' Copiar link</button></div>' +
       '<div class="invite-actions">' +
-        (inStage && CAN_SHARE ? '<button type="button" class="btn btn-primary" data-inv="share">' + icons.screen + ' Compartilhar minha tela</button>' : '') +
+        (inStage && CAN_SHARE ? '<button type="button" class="btn btn-primary" data-inv="share">' + (canPresentNow() ? icons.screen + ' Compartilhar minha tela' : icons.hand + ' Pedir para transmitir') + '</button>' : '') +
         (navigator.share ? '<button type="button" class="btn btn-ghost" data-inv="native">' + icons.send + ' Enviar…</button>' : '') +
         '<a class="btn btn-ghost" href="' + wa + '" target="_blank" rel="noopener noreferrer">WhatsApp</a>' +
       '</div>' +
@@ -962,12 +1132,63 @@ function renderPeople() {
   for (const p of all) {
     const li = document.createElement('li');
     const live = p.id && p.id === state.presenter;
-    li.innerHTML = `<span class="avatar" style="background:${p.color}">${esc(initials(p.name))}</span>
-      <span>${esc(p.name)}${p.me ? ' <span class="muted">(você)</span>' : ''}</span>
-      <span class="tag ${live ? 'live' : ''}">${live ? '● transmitindo' : 'assistindo'}</span>`;
+    const sas = !p.me && state.sas.get(p.id);
+    const tag = live ? '<span class="tag live">● transmitindo</span>'
+      : p.host ? '<span class="tag host">' + icons.crown + ' anfitrião</span>'
+      : '<span class="tag">' + (p.canPresent ? 'pode transmitir' : 'assistindo') + '</span>';
+    const acts = state.me.host && !p.me
+      ? '<span class="pacts">' +
+          (p.host ? '' : '<button class="icon-btn ' + (p.canPresent ? 'on' : '') + '" data-pa="grant" data-id="' + esc(p.id) + '" title="' + (p.canPresent ? 'Revogar transmissão' : 'Permitir transmitir') + '">' + icons.screen + '</button>') +
+          '<button class="icon-btn kick" data-pa="kick" data-id="' + esc(p.id) + '" title="Remover da sala">' + icons.userX + '</button>' +
+        '</span>'
+      : '';
+    li.innerHTML = '<span class="avatar" style="background:' + p.color + '">' + esc(initials(p.name)) + '</span>' +
+      '<span class="pinfo"><span>' + esc(p.name) + (p.me ? ' <span class="muted">(você)</span>' : '') + '</span>' +
+      (sas ? '<small title="Código de verificação">🔒 ' + sas + '</small>' : '') + '</span>' +
+      tag + acts;
     list.append(li);
   }
 }
+
+$('#people-list').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-pa]');
+  if (!b || !state.me.host) return;
+  const p = state.peers.get(b.dataset.id);
+  if (!p) return;
+  if (b.dataset.pa === 'grant') {
+    wsSend({ t: 'grant', id: p.id, allow: !p.canPresent });
+    state.presentReqs.delete(p.id);
+    renderRequests();
+  }
+  if (b.dataset.pa === 'kick' && confirm('Remover ' + p.name + ' da sala?')) wsSend({ t: 'kick', id: p.id });
+});
+
+// ---------------------------------------------------------------------------
+// Pedidos (entrada / transmissão) para o anfitrião
+// ---------------------------------------------------------------------------
+function renderRequests() {
+  const box = $('#requests');
+  if (!state.me.host) { box.innerHTML = ''; return; }
+  const card = (p, kind) => '<div class="req">' +
+    '<span class="avatar" style="background:' + p.color + '">' + esc(initials(p.name)) + '</span>' +
+    '<div class="req-text"><b>' + esc(p.name) + '</b><span>' + (kind === 'knock' ? 'quer entrar na sala' : 'quer transmitir a tela') + '</span></div>' +
+    '<button class="btn btn-ghost" data-req="' + kind + '-no" data-id="' + esc(p.id) + '">Recusar</button>' +
+    '<button class="btn btn-primary" data-req="' + kind + '-yes" data-id="' + esc(p.id) + '">' + (kind === 'knock' ? 'Aceitar' : 'Permitir') + '</button>' +
+    '</div>';
+  box.innerHTML = [...state.knocks.values()].map((p) => card(p, 'knock')).join('') +
+    [...state.presentReqs.values()].map((p) => card(p, 'present')).join('');
+  const total = state.knocks.size + state.presentReqs.size;
+  if (total) document.title = '(' + total + ') ' + fmtCode(state.room) + ' · GSHARE';
+}
+$('#requests').addEventListener('click', (e) => {
+  const b = e.target.closest('[data-req]');
+  if (!b) return;
+  const id = b.dataset.id;
+  const [kind, ans] = b.dataset.req.split('-');
+  if (kind === 'knock') { wsSend({ t: 'admit', id, allow: ans === 'yes' }); state.knocks.delete(id); }
+  else { wsSend({ t: 'grant', id, allow: ans === 'yes' }); state.presentReqs.delete(id); }
+  renderRequests();
+});
 
 function dockBtn({ id, icon, tip, key, active, cls = '', label, disabled, dot }) {
   return `<button class="dock-btn ${cls} ${active ? 'active' : ''}" data-act="${id}" ${disabled ? 'disabled' : ''}
@@ -982,15 +1203,18 @@ function renderDock() {
   el.dock.innerHTML = [
     sharing
       ? dockBtn({ id: 'share', icon: icons.stop, tip: 'Parar transmissão', key: 'S', cls: 'primary live', label: 'Parar' })
-      : dockBtn({ id: 'share', icon: icons.screen, tip: 'Compartilhar tela', key: 'S', cls: 'primary', label: 'Compartilhar', disabled: !CAN_SHARE }),
+      : canPresentNow() || !state.me.id
+        ? dockBtn({ id: 'share', icon: icons.screen, tip: 'Compartilhar tela', key: 'S', cls: 'primary', label: 'Compartilhar', disabled: !CAN_SHARE || state.waiting })
+        : dockBtn({ id: 'share', icon: icons.hand, tip: 'Pedir ao anfitrião para transmitir', key: 'S', cls: 'primary', label: 'Pedir para transmitir', disabled: !CAN_SHARE }),
     sharing ? dockBtn({ id: 'swap', icon: icons.swap, tip: 'Trocar fonte' }) : '',
     sharing ? dockBtn({ id: 'quality', icon: icons.sliders, tip: `Qualidade: ${QUALITY[state.quality].label}` }) : '',
     '<span class="sep"></span>',
-    dockBtn({ id: 'pointer', icon: icons.pointer, tip: 'Ponteiro laser', key: 'P', active: tool === 'pointer' }),
-    dockBtn({ id: 'pen', icon: icons.pen, tip: 'Tinta', key: 'D', active: tool === 'pen' }),
-    dockBtn({ id: 'react', icon: icons.smile, tip: 'Reagir', key: '1–8' }),
+    dockBtn({ id: 'pointer', icon: icons.pointer, tip: inkAllowed() ? 'Ponteiro laser' : 'Desativado pelo anfitrião', key: 'P', active: tool === 'pointer', disabled: !inkAllowed() }),
+    dockBtn({ id: 'pen', icon: icons.pen, tip: inkAllowed() ? 'Tinta' : 'Desativado pelo anfitrião', key: 'D', active: tool === 'pen', disabled: !inkAllowed() }),
+    dockBtn({ id: 'react', icon: icons.smile, tip: reactAllowed() ? 'Reagir' : 'Desativado pelo anfitrião', key: '1–8', disabled: !reactAllowed() }),
     '<span class="sep"></span>',
     dockBtn({ id: 'invite', icon: icons.userPlus, tip: 'Convidar', key: 'I' }),
+    dockBtn({ id: 'security', icon: icons.shield, tip: state.me.host ? 'Segurança da sala' : 'Segurança', key: 'K', active: state.settings.locked || state.settings.lobby }),
     dockBtn({ id: 'chat', icon: icons.chat, tip: 'Chat', key: 'C', active: state.panelOpen, dot: state.unread > 0 }),
     dockBtn({ id: 'record', icon: icons.record, tip: state.recorder ? 'Parar gravação' : 'Gravar', key: 'R', active: !!state.recorder, disabled: !hasVideo && !state.recorder, cls: 'opt-hide' }),
     dockBtn({ id: 'snap', icon: icons.camera, tip: 'Capturar imagem', key: 'T', disabled: !hasVideo, cls: 'opt-hide' }),
@@ -1013,6 +1237,7 @@ const ACTIONS = {
   react: (btn) => openPopover(btn, reactMenu()),
   chat: () => setPanel(!state.panelOpen, 'chat'),
   invite: () => openInvite(),
+  security: (btn) => openPopover(btn, securityMenu(), 'sec'),
   record: toggleRecording,
   snap: snapshot,
   pip: togglePip,
@@ -1023,7 +1248,7 @@ el.dock.addEventListener('click', (e) => {
   const b = e.target.closest('[data-act]');
   if (!b) return;
   const act = b.dataset.act;
-  if (!['quality', 'react', 'pen'].includes(act)) closePopover();
+  if (!['quality', 'react', 'pen', 'security'].includes(act)) closePopover();
   const fn = ACTIONS[act];
   if (fn) fn(b);
 });
@@ -1035,9 +1260,10 @@ el.dock.addEventListener('contextmenu', (e) => {
 // ---------------------------------------------------------------------------
 // Popovers
 // ---------------------------------------------------------------------------
-function openPopover(anchor, html) {
+function openPopover(anchor, html, cls = '') {
   const pop = el.popover;
   if (!pop.hidden && pop._anchor === anchor) { closePopover(); return; }
+  pop.className = 'popover ' + cls;
   pop.innerHTML = html;
   pop.hidden = false;
   pop._anchor = anchor;
@@ -1051,6 +1277,35 @@ function closePopover() { el.popover.hidden = true; el.popover._anchor = null; }
 document.addEventListener('pointerdown', (e) => {
   if (!el.popover.hidden && !el.popover.contains(e.target) && !e.target.closest('[data-act]')) closePopover();
 });
+
+function securityMenu() {
+  const s = state.settings;
+  const sw = (on) => '<span class="sw ' + (on ? 'on' : '') + '"></span>';
+  const row = (key, label, on) => '<button class="opt" data-set="' + key + '"><span>' + label + '</span>' + sw(on) + '</button>';
+  let html = '';
+  if (state.me.host) {
+    html += '<h6>Controle da sala (anfitrião)</h6>' +
+      row('lobby', 'Sala de espera (aprovar entradas)', s.lobby) +
+      row('locked', 'Trancar sala', s.locked) +
+      row('present', 'Todos podem transmitir', s.present === 'all') +
+      row('ink', 'Tinta e ponteiro dos outros', s.ink) +
+      row('reactions', 'Reações', s.reactions) +
+      row('chat', 'Chat', s.chat) +
+      (state.presenter && state.presenter !== state.me.id ? '<button class="opt" data-stop><span>Encerrar transmissão atual</span><small>' + esc(state.peers.get(state.presenter)?.name || '') + '</small></button>' : '') +
+      '<hr/>';
+  } else {
+    const on = [s.locked && 'trancada', s.lobby && 'sala de espera', s.present === 'host' && 'só anfitrião transmite'].filter(Boolean);
+    html += '<h6>Sala</h6><p class="note">' + (on.length ? 'Proteções ativas: ' + on.join(', ') + '.' : 'Sem restrições ativas.') + ' Só o anfitrião muda isso.</p><hr/>';
+  }
+  html += '<h6>Privacidade</h6>' +
+    '<button class="opt" data-relay ' + (state.turn ? '' : 'disabled') + '><span>Ocultar meu IP (via relay)</span>' + sw(state.relay && state.turn) + '</button>' +
+    '<p class="note">' + (state.turn ? 'Sua conexão passa por um servidor TURN; os outros não veem seu IP. Vale para as próximas conexões.' : 'Indisponível: o servidor não tem TURN configurado.') + '</p>';
+  const sas = !state.localStream && state.presenter ? state.sas.get(state.presenter) : null;
+  html += '<h6>Verificação</h6>' + (sas
+    ? '<div class="sas">' + sas + '</div><p class="note">Peça ao apresentador para ler os emojis dele (por voz ou outro app). Iguais = ninguém interceptou.</p>'
+    : '<p class="note">' + (state.localStream ? 'Os emojis de cada espectador aparecem na aba Pessoas.' : 'Aparece quando você estiver assistindo uma transmissão.') + ' Mídia sempre criptografada (DTLS-SRTP).</p>');
+  return html;
+}
 
 function qualityMenu() {
   return `<h6>Qualidade</h6>${Object.entries(QUALITY).map(([k, q]) =>
@@ -1074,7 +1329,23 @@ el.popover.addEventListener('click', (e) => {
   const c = e.target.closest('[data-c]');
   if (c) { overlay.setColor(c.dataset.c); $$('[data-c]', el.popover).forEach((b) => b.classList.toggle('sel', b === c)); return; }
   if (e.target.closest('[data-keep]')) { overlay.setKeep(!overlay.getKeep()); el.popover.innerHTML = penMenu(); return; }
-  if (e.target.closest('[data-clear]')) { clearInk(); closePopover(); }
+  if (e.target.closest('[data-clear]')) { clearInk(); closePopover(); return; }
+  const set = e.target.closest('[data-set]');
+  if (set && state.me.host) {
+    const k = set.dataset.set;
+    const s = state.settings;
+    const patch = k === 'present' ? { present: s.present === 'all' ? 'host' : 'all' } : { [k]: !s[k] };
+    if (k === 'locked' && !s.locked && !confirm('Trancar a sala? Ninguém novo conseguirá entrar.')) return;
+    wsSend({ t: 'settings', settings: patch });
+    return;
+  }
+  if (e.target.closest('[data-stop]') && state.me.host) { wsSend({ t: 'stop-presenter' }); closePopover(); return; }
+  if (e.target.closest('[data-relay]') && state.turn) {
+    state.relay = !state.relay;
+    localStorage.setItem('gshare:relay', state.relay ? '1' : '0');
+    toast(state.relay ? 'IP oculto nas próximas conexões' : 'Conexão direta reativada', state.me.color);
+    el.popover.innerHTML = securityMenu();
+  }
 });
 
 // ---------------------------------------------------------------------------
@@ -1092,6 +1363,9 @@ const COMMANDS = [
   { label: () => 'Ver participantes', icon: icons.user, run: () => setPanel(true, 'people') },
   { label: () => 'Convidar pessoas (código, link, QR)', icon: icons.userPlus, key: 'I', run: () => openInvite() },
   { label: () => 'Copiar link da sala', icon: icons.link, key: 'L', run: copyLink },
+  { label: () => 'Segurança da sala', icon: icons.shield, key: 'K', run: () => { const b = $('[data-act="security"]'); if (b) openPopover(b, securityMenu(), 'sec'); } },
+  { label: () => (state.settings.locked ? 'Destrancar sala' : 'Trancar sala'), icon: icons.lock, when: () => state.me.host, run: () => wsSend({ t: 'settings', settings: { locked: !state.settings.locked } }) },
+  { label: () => (state.settings.lobby ? 'Desligar sala de espera' : 'Ligar sala de espera'), icon: icons.shield, when: () => state.me.host, run: () => wsSend({ t: 'settings', settings: { lobby: !state.settings.lobby } }) },
   { label: () => (state.recorder ? 'Parar gravação' : 'Gravar (com anotações)'), icon: icons.record, key: 'R', run: toggleRecording },
   { label: () => 'Capturar imagem', icon: icons.camera, key: 'T', run: snapshot },
   { label: () => 'Picture-in-picture', icon: icons.pip, run: togglePip },
@@ -1156,7 +1430,7 @@ window.addEventListener('keydown', (e) => {
   const k = e.key.toLowerCase();
   const map = {
     s: ACTIONS.share, p: () => setTool('pointer'), d: () => setTool('pen'), e: clearInk,
-    c: ACTIONS.chat, i: () => openInvite(), f: toggleFullscreen, r: toggleRecording, t: snapshot, l: copyLink, '?': openPalette,
+    c: ACTIONS.chat, i: () => openInvite(), k: () => { const b = $('[data-act="security"]'); if (b) openPopover(b, securityMenu(), 'sec'); }, f: toggleFullscreen, r: toggleRecording, t: snapshot, l: copyLink, '?': openPalette,
   };
   if (map[k]) { e.preventDefault(); map[k](); return; }
   const n = Number(e.key);
@@ -1211,6 +1485,6 @@ setInterval(updateStats, 1000);
 // ---------------------------------------------------------------------------
 // Boot
 // ---------------------------------------------------------------------------
-fetch('/config.json').then((r) => r.json()).then((c) => { if (c?.iceServers) state.config.iceServers = c.iceServers; }).catch(() => {});
+fetch('/config.json').then((r) => r.json()).then((c) => { if (c?.iceServers?.length && !state.me.id) state.config.iceServers = c.iceServers; }).catch(() => {});
 window.addEventListener('beforeunload', () => { state.leaving = true; state.ws?.close(); });
 route();

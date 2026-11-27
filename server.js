@@ -1,37 +1,40 @@
-// GSHARE — servidor HTTP estático + sinalização WebRTC via WebSocket.
-// A mídia (tela/áudio) trafega P2P entre navegadores; o servidor só troca
-// mensagens de sinalização, chat, reações, ponteiros e anotações.
+// GSHARE — servidor Node (alternativa ao Cloudflare Worker).
+// HTTP estático + WebSocket (/ws). Regras da sala ficam em src/room-core.js.
 
 import http from 'node:http';
 import { readFile, stat } from 'node:fs/promises';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { randomUUID } from 'node:crypto';
 import { WebSocketServer } from 'ws';
+import { RoomCore, ROOM_RE, MAX_MSG_BYTES, clean, cloudflareTurn, parseIce, originAllowed } from './src/room-core.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const PUBLIC_DIR = path.join(__dirname, 'public');
 const PORT = Number(process.env.PORT) || 3000;
-const MAX_PEERS_PER_ROOM = Number(process.env.MAX_PEERS) || 30;
-const MAX_MSG_BYTES = 64 * 1024;
-const CHAT_HISTORY = 60;
+const MAX_PEERS = Number(process.env.MAX_PEERS) || 30;
+const ALLOWED_ORIGINS = process.env.ALLOWED_ORIGINS || '';
+const TRUST_PROXY = process.env.TRUST_PROXY === '1';
 
 const DEFAULT_ICE = [
+  { urls: 'stun:stun.cloudflare.com:3478' },
   { urls: 'stun:stun.l.google.com:19302' },
-  { urls: 'stun:stun1.l.google.com:19302' },
 ];
+const BASE_ICE = parseIce(process.env.ICE_SERVERS, DEFAULT_ICE);
 
-function loadIceServers() {
-  if (!process.env.ICE_SERVERS) return DEFAULT_ICE;
+let iceCache = null;
+async function iceServers() {
+  const { TURN_KEY_ID, TURN_KEY_API_TOKEN } = process.env;
+  if (!TURN_KEY_ID || !TURN_KEY_API_TOKEN) return BASE_ICE;
+  if (iceCache && iceCache.exp > Date.now()) return iceCache.list;
   try {
-    const parsed = JSON.parse(process.env.ICE_SERVERS);
-    if (Array.isArray(parsed)) return parsed;
-  } catch {
-    console.warn('[gshare] ICE_SERVERS inválido, usando STUN padrão');
+    const list = await cloudflareTurn(TURN_KEY_ID, TURN_KEY_API_TOKEN);
+    iceCache = { list, exp: Date.now() + 60 * 60 * 1000 };
+    return list;
+  } catch (err) {
+    console.error('[gshare] turn', err.message);
+    return BASE_ICE;
   }
-  return DEFAULT_ICE;
 }
-const ICE_SERVERS = loadIceServers();
 
 const MIME = {
   '.html': 'text/html; charset=utf-8',
@@ -41,15 +44,72 @@ const MIME = {
   '.svg': 'image/svg+xml',
   '.png': 'image/png',
   '.ico': 'image/x-icon',
-  '.webmanifest': 'application/manifest+json',
 };
 
+// Mesmos cabeçalhos de public/_headers (usado no Cloudflare).
 const SECURITY_HEADERS = {
+  'Content-Security-Policy': "default-src 'self'; script-src 'self'; style-src 'self' 'unsafe-inline'; img-src 'self' data: blob:; media-src 'self' blob:; connect-src 'self'; frame-ancestors 'none'; base-uri 'none'; form-action 'self'; object-src 'none'",
+  'Strict-Transport-Security': 'max-age=31536000; includeSubDomains',
+  'X-Frame-Options': 'DENY',
   'X-Content-Type-Options': 'nosniff',
   'Referrer-Policy': 'no-referrer',
-  'Permissions-Policy': 'display-capture=(self), fullscreen=(self), picture-in-picture=(self)',
+  'Cross-Origin-Opener-Policy': 'same-origin',
+  'Permissions-Policy': 'display-capture=(self), fullscreen=(self), picture-in-picture=(self), camera=(), microphone=(), geolocation=()',
 };
 
+// ---------------------------------------------------------------------------
+// Limite por IP (prévia de sala e conexões WebSocket)
+// ---------------------------------------------------------------------------
+const ipHits = new Map();
+function clientIp(req) {
+  if (TRUST_PROXY) {
+    const fwd = req.headers['cf-connecting-ip'] || String(req.headers['x-forwarded-for'] || '').split(',')[0].trim();
+    if (fwd) return fwd;
+  }
+  return req.socket.remoteAddress || 'unknown';
+}
+function limited(key, max = 30, windowMs = 60_000) {
+  const now = Date.now();
+  const e = ipHits.get(key);
+  if (!e || e.reset < now) { ipHits.set(key, { n: 1, reset: now + windowMs }); return false; }
+  e.n++;
+  return e.n > max;
+}
+setInterval(() => { const now = Date.now(); for (const [k, v] of ipHits) if (v.reset < now) ipHits.delete(k); }, 60_000).unref();
+
+// ---------------------------------------------------------------------------
+// Salas
+// ---------------------------------------------------------------------------
+/** @type {Map<string, {code:string, sockets:Set<any>, state:any, core:RoomCore}>} */
+const rooms = new Map();
+
+function getRoom(code) {
+  let room = rooms.get(code);
+  if (room) return room;
+  room = { code, sockets: new Set(), state: null, core: null };
+  room.core = new RoomCore({
+    room: code,
+    maxPeers: MAX_PEERS,
+    peers: () => [...room.sockets],
+    send: (p, msg) => { if (p.ws.readyState === p.ws.OPEN) p.ws.send(JSON.stringify(msg)); },
+    save: () => {},
+    close: (p, c, reason) => { try { p.ws.close(c, reason); } catch { /* noop */ } },
+    load: async () => room.state,
+    store: async (st) => { room.state = st; },
+    clear: async () => { room.state = null; },
+    ice: iceServers,
+  });
+  rooms.set(code, room);
+  return room;
+}
+
+function dropIfEmpty(room) {
+  if (room.sockets.size === 0) rooms.delete(room.code);
+}
+
+// ---------------------------------------------------------------------------
+// HTTP
+// ---------------------------------------------------------------------------
 async function serveFile(res, filePath, status = 200) {
   const data = await readFile(filePath);
   const ext = path.extname(filePath).toLowerCase();
@@ -61,49 +121,41 @@ async function serveFile(res, filePath, status = 200) {
   res.end(data);
 }
 
+function sendJson(res, data, status = 200) {
+  res.writeHead(status, { 'Content-Type': MIME['.json'], 'Cache-Control': 'no-store', ...SECURITY_HEADERS });
+  res.end(JSON.stringify(data));
+}
+
 const server = http.createServer(async (req, res) => {
   try {
     const url = new URL(req.url, 'http://localhost');
     const pathname = decodeURIComponent(url.pathname);
 
+    if (pathname === '/health') { res.writeHead(200, { 'Content-Type': 'text/plain' }); res.end('ok'); return; }
+
     if (pathname === '/config.json') {
-      res.writeHead(200, { 'Content-Type': MIME['.json'], 'Cache-Control': 'no-store', ...SECURITY_HEADERS });
-      res.end(JSON.stringify({ iceServers: ICE_SERVERS, maxPeers: MAX_PEERS_PER_ROOM }));
+      sendJson(res, { iceServers: BASE_ICE.filter((s) => !s.credential), turn: !!process.env.TURN_KEY_ID });
       return;
     }
 
-    // Prévia da sala (para a tela inicial): existe? quantas pessoas? quem transmite?
     if (pathname === '/api/room') {
+      if (limited(`api:${clientIp(req)}`)) { sendJson(res, { error: 'rate-limited' }, 429); return; }
       const code = clean(url.searchParams.get('code'), 32).toLowerCase();
       const room = ROOM_RE.test(code) ? rooms.get(code) : null;
-      const presenter = room?.presenter ? room.peers.get(room.presenter)?.name ?? null : null;
-      res.writeHead(200, { 'Content-Type': MIME['.json'], 'Cache-Control': 'no-store', ...SECURITY_HEADERS });
-      res.end(JSON.stringify({ code, active: !!room?.peers.size, peers: room?.peers.size || 0, presenter }));
+      const info = room ? await room.core.info() : { active: false, peers: 0 };
+      sendJson(res, { code, ...info });
       return;
     }
 
-    if (pathname === '/health') {
-      res.writeHead(200, { 'Content-Type': 'text/plain' });
-      res.end(`ok rooms=${rooms.size}`);
-      return;
-    }
-
-    // SPA: /r/<sala> sempre entrega o index.
-    if (pathname === '/' || pathname.startsWith('/r/')) {
-      await serveFile(res, path.join(PUBLIC_DIR, 'index.html'));
-      return;
-    }
+    if (pathname === '/' || pathname.startsWith('/r/')) { await serveFile(res, path.join(PUBLIC_DIR, 'index.html')); return; }
 
     const filePath = path.normalize(path.join(PUBLIC_DIR, pathname));
-    if (!filePath.startsWith(PUBLIC_DIR + path.sep)) {
-      res.writeHead(403).end();
+    if (!filePath.startsWith(PUBLIC_DIR + path.sep) || path.basename(filePath).startsWith('_')) {
+      res.writeHead(404).end();
       return;
     }
     const info = await stat(filePath).catch(() => null);
-    if (!info || !info.isFile()) {
-      await serveFile(res, path.join(PUBLIC_DIR, 'index.html'), 404);
-      return;
-    }
+    if (!info || !info.isFile()) { await serveFile(res, path.join(PUBLIC_DIR, 'index.html'), 404); return; }
     await serveFile(res, filePath);
   } catch (err) {
     console.error('[gshare] http', err);
@@ -113,156 +165,52 @@ const server = http.createServer(async (req, res) => {
 });
 
 // ---------------------------------------------------------------------------
-// Salas
+// WebSocket
 // ---------------------------------------------------------------------------
+const wss = new WebSocketServer({
+  server,
+  path: '/ws',
+  maxPayload: MAX_MSG_BYTES,
+  verifyClient: ({ origin, req }, done) => {
+    if (!originAllowed(origin, req.headers.host, ALLOWED_ORIGINS)) return done(false, 403, 'Forbidden origin');
+    if (limited(`ws:${clientIp(req)}`)) return done(false, 429, 'Too many requests');
+    const code = (new URL(req.url, 'http://x').searchParams.get('room') || '').toLowerCase();
+    if (!ROOM_RE.test(code)) return done(false, 400, 'Bad room');
+    done(true);
+  },
+});
 
-/** @type {Map<string, {peers: Map<string, Peer>, presenter: string|null, chat: object[]}>} */
-const rooms = new Map();
-const ROOM_RE = /^[a-z0-9][a-z0-9-]{2,31}$/;
+wss.on('connection', (ws, req) => {
+  const code = new URL(req.url, 'http://x').searchParams.get('room').toLowerCase();
+  const room = getRoom(code);
+  const peer = { ws, data: { room: code }, rl: {}, alive: true };
+  room.sockets.add(peer);
 
-/**
- * @typedef {{ id: string, ws: import('ws').WebSocket, name: string, color: string, room: string, alive: boolean }} Peer
- */
-
-const clean = (s, max) => String(s ?? '').replace(/[\u0000-\u001f\u007f]/g, '').trim().slice(0, max);
-const isColor = (c) => typeof c === 'string' && /^#[0-9a-f]{6}$/i.test(c);
-const publicPeer = (p) => ({ id: p.id, name: p.name, color: p.color });
-
-function send(ws, msg) {
-  if (ws.readyState === ws.OPEN) ws.send(JSON.stringify(msg));
-}
-
-function broadcast(room, msg, exceptId = null) {
-  const data = JSON.stringify(msg);
-  for (const peer of room.peers.values()) {
-    if (peer.id !== exceptId && peer.ws.readyState === peer.ws.OPEN) peer.ws.send(data);
-  }
-}
-
-function leave(peer) {
-  const room = rooms.get(peer.room);
-  if (!room || !room.peers.has(peer.id)) return;
-  room.peers.delete(peer.id);
-  if (room.presenter === peer.id) {
-    room.presenter = null;
-    broadcast(room, { t: 'presenter', id: null });
-  }
-  broadcast(room, { t: 'peer-left', id: peer.id });
-  if (room.peers.size === 0) rooms.delete(peer.room);
-}
-
-const wss = new WebSocketServer({ server, path: '/ws', maxPayload: MAX_MSG_BYTES });
-
-wss.on('connection', (ws) => {
-  /** @type {Peer|null} */
-  let peer = null;
-
-  ws.on('pong', () => { if (peer) peer.alive = true; });
-
-  ws.on('message', (raw) => {
-    let msg;
-    try { msg = JSON.parse(raw); } catch { return; }
-    if (!msg || typeof msg.t !== 'string') return;
-
-    if (msg.t === 'join') {
-      if (peer) return;
-      const code = clean(msg.room, 32).toLowerCase();
-      if (!ROOM_RE.test(code)) return send(ws, { t: 'error', code: 'bad-room' });
-      let room = rooms.get(code);
-      if (!room) {
-        room = { peers: new Map(), presenter: null, chat: [] };
-        rooms.set(code, room);
-      }
-      if (room.peers.size >= MAX_PEERS_PER_ROOM) return send(ws, { t: 'error', code: 'room-full' });
-
-      peer = {
-        id: randomUUID().slice(0, 8),
-        ws,
-        name: clean(msg.name, 24) || 'Anônimo',
-        color: isColor(msg.color) ? msg.color : '#c8ff3d',
-        room: code,
-        alive: true,
-      };
-      room.peers.set(peer.id, peer);
-      send(ws, {
-        t: 'welcome',
-        id: peer.id,
-        room: code,
-        peers: [...room.peers.values()].filter((p) => p.id !== peer.id).map(publicPeer),
-        presenter: room.presenter,
-        chat: room.chat,
-      });
-      broadcast(room, { t: 'peer-joined', peer: publicPeer(peer) }, peer.id);
-      return;
-    }
-
-    if (!peer) return;
-    const room = rooms.get(peer.room);
-    if (!room) return;
-
-    switch (msg.t) {
-      case 'signal': {
-        const target = room.peers.get(msg.to);
-        if (target) send(target.ws, { t: 'signal', from: peer.id, data: msg.data });
-        break;
-      }
-      case 'present': {
-        room.presenter = peer.id;
-        broadcast(room, { t: 'presenter', id: peer.id });
-        break;
-      }
-      case 'unpresent': {
-        if (room.presenter === peer.id) {
-          room.presenter = null;
-          broadcast(room, { t: 'presenter', id: null });
-        }
-        break;
-      }
-      case 'chat': {
-        const text = clean(msg.text, 600);
-        if (!text) break;
-        const entry = { t: 'chat', from: peer.id, name: peer.name, color: peer.color, text, ts: Date.now() };
-        room.chat.push(entry);
-        if (room.chat.length > CHAT_HISTORY) room.chat.shift();
-        broadcast(room, entry);
-        break;
-      }
-      case 'rename': {
-        peer.name = clean(msg.name, 24) || peer.name;
-        if (isColor(msg.color)) peer.color = msg.color;
-        broadcast(room, { t: 'peer-updated', peer: publicPeer(peer) });
-        break;
-      }
-      // Mensagens efêmeras de interação: repassadas sem guardar estado.
-      case 'pointer':
-      case 'draw':
-      case 'clear':
-      case 'react':
-      case 'typing': {
-        broadcast(room, { ...msg, from: peer.id }, peer.id);
-        break;
-      }
-      default:
-        break;
-    }
+  ws.on('pong', () => { peer.alive = true; });
+  ws.on('message', (raw, isBinary) => {
+    if (isBinary) return;
+    room.core.onMessage(peer, raw.toString()).catch((e) => console.error('[gshare] msg', e));
   });
-
-  ws.on('close', () => { if (peer) leave(peer); });
-  ws.on('error', () => { if (peer) leave(peer); });
+  const bye = async () => {
+    if (!room.sockets.has(peer)) return;
+    await room.core.onClose(peer).catch((e) => console.error('[gshare] close', e));
+    room.sockets.delete(peer);
+    dropIfEmpty(room);
+  };
+  ws.on('close', bye);
+  ws.on('error', bye);
+  ws._gshare = { peer, bye };
 });
 
 // Derruba conexões mortas a cada 25s.
-const heartbeat = setInterval(() => {
-  for (const room of rooms.values()) {
-    for (const peer of room.peers.values()) {
-      if (!peer.alive) { peer.ws.terminate(); leave(peer); continue; }
-      peer.alive = false;
-      try { peer.ws.ping(); } catch { /* noop */ }
-    }
+setInterval(() => {
+  for (const ws of wss.clients) {
+    const g = ws._gshare;
+    if (!g) continue;
+    if (!g.peer.alive) { ws.terminate(); g.bye(); continue; }
+    g.peer.alive = false;
+    try { ws.ping(); } catch { /* noop */ }
   }
-}, 25_000);
-wss.on('close', () => clearInterval(heartbeat));
+}, 25_000).unref();
 
-server.listen(PORT, () => {
-  console.log(`[gshare] rodando em http://localhost:${PORT}`);
-});
+server.listen(PORT, () => console.log(`[gshare] rodando em http://localhost:${PORT}`));

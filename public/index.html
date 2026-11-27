@@ -65,6 +65,7 @@
       </button>
 
       <div class="top-right">
+        <span id="verify" class="pill mono small verify" hidden title="Código de verificação da conexão"></span>
         <span id="stats" class="pill mono small" hidden></span>
         <div id="avatars" class="avatars" title="Participantes"></div>
       </div>
@@ -80,13 +81,16 @@
         <div id="connecting" class="connecting" hidden>
           <div class="empty-ring"><span></span><span></span><span></span></div>
           <h2 id="connecting-title">Conectando…</h2>
-          <p class="muted">Isso costuma levar um segundo.</p>
+          <p class="muted" id="connecting-sub">Isso costuma levar um segundo.</p>
         </div>
       </div>
 
       <button id="unmute" class="pill unmute" hidden>🔊 Ativar som</button>
+      <div id="rec-notice" class="pill rec-notice small" hidden></div>
       <div id="rec-badge" class="pill rec-badge mono small" hidden><span class="rec-dot"></span><span id="rec-time">00:00</span></div>
     </main>
+
+    <div id="requests" class="requests" aria-live="polite"></div>
 
     <nav id="dock" class="dock" aria-label="Controles"></nav>
 

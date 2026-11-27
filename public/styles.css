@@ -443,3 +443,57 @@ kbd {
   .qr { width: 130px; }
 }
 .tiles.small span.dash, .tiles span.dash { width: auto; border: 0; background: none; }
+
+/* ==========================================================================
+   SEGURANÇA / ANFITRIÃO
+   ========================================================================== */
+.requests {
+  position: absolute; top: 70px; right: 24px; z-index: 40; display: flex; flex-direction: column; gap: 10px;
+  width: min(340px, calc(100vw - 32px)); pointer-events: none;
+}
+.req {
+  pointer-events: auto; display: flex; align-items: center; gap: 12px; padding: 12px 12px 12px 14px; border-radius: 14px;
+  background: var(--surface-solid); border: 1px solid var(--line-2); box-shadow: 0 20px 50px -20px rgba(0,0,0,.9);
+  animation: pop .25s var(--ease);
+}
+.req .avatar { margin: 0; border: 0; flex: none; }
+.req-text { flex: 1; min-width: 0; font-size: 13px; line-height: 1.35; }
+.req-text b { display: block; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.req-text span { color: var(--muted); font-size: 12px; }
+.req .btn { height: 32px; padding: 0 12px; font-size: 12px; }
+
+.rec-notice {
+  position: absolute; left: 50%; top: 16px; transform: translateX(-50%); z-index: 6; color: #fff;
+  border-color: rgba(255,77,77,.4); background: rgba(40,10,10,.75);
+}
+.rec-notice::before { content: ""; width: 8px; height: 8px; border-radius: 50%; background: var(--danger); animation: blink 1s steps(2) infinite; }
+
+.verify { cursor: help; letter-spacing: .1em; border-color: rgba(200,255,61,.3); }
+
+.people-list .tag.host { color: var(--accent); display: inline-flex; align-items: center; gap: 4px; }
+.people-list .tag .i { width: 12px; height: 12px; }
+.people-list .pinfo { display: flex; flex-direction: column; min-width: 0; }
+.people-list .pinfo small { color: var(--muted); font: 11px var(--mono); letter-spacing: .08em; }
+.people-list .pacts { margin-left: 6px; display: flex; gap: 2px; }
+.people-list .pacts .icon-btn { width: 28px; height: 28px; }
+.people-list .pacts .icon-btn.on { color: var(--accent); }
+.people-list .pacts .icon-btn.kick:hover { color: var(--danger); background: rgba(255,77,77,.12); }
+.people-list .pacts .i { width: 15px; height: 15px; }
+
+.popover.sec { width: 300px; }
+.popover .opt .sw {
+  width: 30px; height: 18px; border-radius: 9px; background: rgba(255,255,255,.12); position: relative; flex: none; transition: background .2s;
+}
+.popover .opt .sw::after {
+  content: ""; position: absolute; top: 2px; left: 2px; width: 14px; height: 14px; border-radius: 50%; background: var(--text); transition: transform .2s var(--ease);
+}
+.popover .opt .sw.on { background: var(--accent); }
+.popover .opt .sw.on::after { transform: translateX(12px); background: var(--accent-ink); }
+.popover .opt:disabled { opacity: .45; cursor: not-allowed; }
+.popover .note { margin: 2px 12px 8px; color: var(--muted); font-size: 11.5px; line-height: 1.4; }
+.popover .sas { margin: 2px 12px 10px; font-size: 22px; letter-spacing: .15em; }
+.popover hr { border: 0; border-top: 1px solid var(--line); margin: 6px 4px; }
+
+.chat-form input:disabled { opacity: .5; }
+.dock-btn .lockdot { position: absolute; top: 7px; right: 7px; width: 7px; height: 7px; border-radius: 50%; background: var(--danger); }
+@media (max-width: 900px) { .requests { top: 64px; right: 12px; } }
